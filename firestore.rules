@@ -160,7 +160,7 @@ service cloud.firestore {
           'rulesHighlights', 'updatedAtMs', 'updatedAt'
         ])
         && data.slug is string && data.slug == gameSlug
-        && (data.slug == 'pool8' || data.slug == 'fc27' || data.slug == 'custom')
+        && (data.slug == 'ctr' || data.slug == 'pool8' || data.slug == 'fc27' || data.slug == 'custom')
         && data.nameAr is string && data.nameAr.size() >= 1 && data.nameAr.size() <= 80
         && data.nameEn is string && data.nameEn.size() >= 1 && data.nameEn.size() <= 80
         && (!data.keys().hasAny(['modeLabel']) || (data.modeLabel is string && data.modeLabel.size() <= 120))
@@ -183,18 +183,20 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'title', 'gameSlug', 'customGameName', 'modeTag', 'formatLabel',
-          'venueName', 'prizePool', 'maxSlots', 'registeredCount', 'registrationOpen',
+          'venueName', 'prizePool', 'entryFee', 'feePaymentNote', 'maxSlots', 'registeredCount', 'registrationOpen',
           'resultsEntryOpen', 'lastAiMatchupSummary', 'status', 'isFeatured',
           'entryType', 'rules', 'winnerName', 'rounds', 'updatedAtMs', 'createdAt', 'updatedAt'
         ])
         && data.id is string && data.id == tournamentId && isValidId(data.id)
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
-        && data.gameSlug is string && (data.gameSlug == 'pool8' || data.gameSlug == 'fc27' || data.gameSlug == 'custom')
+        && data.gameSlug is string && (data.gameSlug == 'ctr' || data.gameSlug == 'pool8' || data.gameSlug == 'fc27' || data.gameSlug == 'custom')
         && (!data.keys().hasAny(['customGameName']) || data.customGameName == null || (data.customGameName is string && data.customGameName.size() <= 120))
         && data.modeTag is string && (data.modeTag == '1v1' || data.modeTag == '2v2' || data.modeTag == '4v4')
         && (!data.keys().hasAny(['formatLabel']) || (data.formatLabel is string && data.formatLabel.size() <= 120))
         && (!data.keys().hasAny(['venueName']) || (data.venueName is string && data.venueName.size() <= 160))
         && (!data.keys().hasAny(['prizePool']) || (data.prizePool is string && data.prizePool.size() <= 120))
+        && (!data.keys().hasAny(['entryFee']) || data.entryFee == null || (data.entryFee is string && data.entryFee.size() <= 60))
+        && (!data.keys().hasAny(['feePaymentNote']) || data.feePaymentNote == null || (data.feePaymentNote is string && data.feePaymentNote.size() <= 240))
         && data.maxSlots is number && data.maxSlots >= 4 && data.maxSlots <= 64
         && data.registeredCount is number && data.registeredCount >= 0 && data.registeredCount <= 64
         && data.registrationOpen is bool
@@ -222,7 +224,9 @@ service cloud.firestore {
           'id', 'tournamentId', 'registeredByUid', 'participantId',
           'name', 'teamName', 'username', 'teammateUsername', 'rosterMembers',
           'checkedInHandles', 'groupName', 'seed', 'gameId', 'isTeam',
-          'assignedSeatIndex', 'createdAt', 'updatedAt'
+          'assignedSeatIndex', 'feeStatus', 'paymentMethod', 'paymentRef',
+          'feeConfirmedAt', 'feeVerificationState', 'feeVerificationNote',
+          'feeRejectionReason', 'paymentProofSubmittedAt', 'createdAt', 'updatedAt'
         ])
         && data.id is string && data.id == registrationId && isValidId(data.id)
         && data.tournamentId is string && data.tournamentId == tournamentId && isValidId(data.tournamentId)
@@ -239,6 +243,14 @@ service cloud.firestore {
         && (!data.keys().hasAny(['gameId']) || (data.gameId is string && data.gameId.size() <= 50))
         && data.isTeam is bool
         && (!data.keys().hasAny(['assignedSeatIndex']) || (data.assignedSeatIndex is number && data.assignedSeatIndex >= 0 && data.assignedSeatIndex <= 3))
+        && (!data.keys().hasAny(['feeStatus']) || (data.feeStatus is string && (data.feeStatus == 'pending' || data.feeStatus == 'paid' || data.feeStatus == 'waived')))
+        && (!data.keys().hasAny(['paymentMethod']) || (data.paymentMethod is string && (data.paymentMethod == 'cash' || data.paymentMethod == 'instapay' || data.paymentMethod == 'vodafone_cash' || data.paymentMethod == 'fawaterak' || data.paymentMethod == 'sha7nawy' || data.paymentMethod == 'free')))
+        && (!data.keys().hasAny(['paymentRef']) || data.paymentRef == null || (data.paymentRef is string && data.paymentRef.size() <= 80))
+        && (!data.keys().hasAny(['feeConfirmedAt']) || data.feeConfirmedAt == null || (data.feeConfirmedAt is string && data.feeConfirmedAt.size() <= 60))
+        && (!data.keys().hasAny(['feeVerificationState']) || (data.feeVerificationState is string && (data.feeVerificationState == 'unverified' || data.feeVerificationState == 'under_review' || data.feeVerificationState == 'auto_verified' || data.feeVerificationState == 'admin_verified' || data.feeVerificationState == 'rejected')))
+        && (!data.keys().hasAny(['feeVerificationNote']) || data.feeVerificationNote == null || (data.feeVerificationNote is string && data.feeVerificationNote.size() <= 240))
+        && (!data.keys().hasAny(['feeRejectionReason']) || data.feeRejectionReason == null || (data.feeRejectionReason is string && data.feeRejectionReason.size() <= 200))
+        && (!data.keys().hasAny(['paymentProofSubmittedAt']) || data.paymentProofSubmittedAt == null || (data.paymentProofSubmittedAt is string && data.paymentProofSubmittedAt.size() <= 60))
         && data.createdAt is timestamp
         && data.updatedAt == request.time;
     }
@@ -318,6 +330,45 @@ service cloud.firestore {
         && data.readBy is list && data.readBy.size() <= 50
         && (data.readBy.size() == 0 || (data.readBy[0] is string && data.readBy[0].size() <= 128))
         && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidPaymentProofDoc(data, proofId) {
+      return data.keys().hasAll([
+          'id', 'tournamentId', 'participantId', 'submittedByUid',
+          'verificationState', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'tournamentId', 'participantId', 'submittedByUid',
+          'paymentMethod', 'paymentRef', 'receiptImageUrl',
+          'verificationState', 'verificationNote', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id == proofId && isValidId(data.id)
+        && data.tournamentId is string && isValidId(data.tournamentId)
+        && data.participantId is string && data.participantId.size() >= 1 && data.participantId.size() <= 128
+        && data.submittedByUid is string && isValidId(data.submittedByUid)
+        && (!data.keys().hasAny(['paymentMethod']) || (data.paymentMethod is string && (data.paymentMethod == 'cash' || data.paymentMethod == 'instapay' || data.paymentMethod == 'vodafone_cash' || data.paymentMethod == 'fawaterak' || data.paymentMethod == 'sha7nawy' || data.paymentMethod == 'free')))
+        && (!data.keys().hasAny(['paymentRef']) || data.paymentRef == null || (data.paymentRef is string && data.paymentRef.size() <= 80))
+        && (!data.keys().hasAny(['receiptImageUrl']) || data.receiptImageUrl == null || (data.receiptImageUrl is string && data.receiptImageUrl.size() <= 250000))
+        && (data.verificationState == 'unverified' || data.verificationState == 'under_review' || data.verificationState == 'auto_verified' || data.verificationState == 'admin_verified' || data.verificationState == 'rejected')
+        && (!data.keys().hasAny(['verificationNote']) || data.verificationNote == null || (data.verificationNote is string && data.verificationNote.size() <= 240))
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidSiteSettingDoc(data, settingId) {
+      return data.keys().hasAll(['id', 'maintenanceMode', 'updatedAtMs', 'updatedByUid', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'maintenanceMode', 'maintenanceEndsAtMs', 'maintenanceDurationMs',
+          'maintenanceShowPacman', 'updatedAtMs', 'updatedByUid', 'updatedAt'
+        ])
+        && data.id is string && data.id == settingId && isValidId(data.id)
+        && data.maintenanceMode is bool
+        && (!data.keys().hasAny(['maintenanceEndsAtMs']) || (data.maintenanceEndsAtMs is number && data.maintenanceEndsAtMs >= 0))
+        && (!data.keys().hasAny(['maintenanceDurationMs']) || (data.maintenanceDurationMs is number && data.maintenanceDurationMs >= 0))
+        && (!data.keys().hasAny(['maintenanceShowPacman']) || data.maintenanceShowPacman is bool)
+        && data.updatedAtMs is number && data.updatedAtMs >= 0
+        && data.updatedByUid is string && data.updatedByUid == request.auth.uid && isValidId(data.updatedByUid)
         && data.updatedAt == request.time;
     }
 
@@ -478,19 +529,23 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'title', 'gameSlug', 'customGameName', 'modeTag', 'formatLabel',
-          'venueName', 'prizePool', 'maxSlots', 'registeredCount', 'registrationOpen',
+          'venueName', 'prizePool', 'entryFee', 'feePaymentNote', 'maxSlots', 'registeredCount', 'registrationOpen',
           'resultsEntryOpen', 'lastAiMatchupSummary', 'status', 'isFeatured',
           'entryType', 'rules', 'winnerName', 'rounds', 'updatedAtMs', 'updatedAt'
         ]);
       allow delete: if isValidId(tournamentId) && isAdmin();
 
       match /registrations/{registrationId} {
-        allow get: if isValidId(tournamentId) && isValidId(registrationId);
-        allow list: if true;
+        allow get: if isValidId(tournamentId) && isValidId(registrationId)
+          && isSignedIn()
+          && (existing().registeredByUid == request.auth.uid || isAdmin());
+        allow list: if isSignedIn()
+          && (resource.data.registeredByUid == request.auth.uid || isAdmin());
         allow create: if isValidId(tournamentId) && isValidId(registrationId)
           && isVerifiedUser()
           && incoming().createdAt == request.time
           && isValidRegistrationDoc(incoming(), tournamentId, registrationId)
+          && (!incoming().keys().hasAny(['feeStatus']) || isAdmin() || incoming().feeStatus == 'pending')
           && exists(/databases/$(database)/documents/tournaments/$(tournamentId))
           && (
             isAdmin()
@@ -500,17 +555,34 @@ service cloud.firestore {
             )
           );
         allow update: if isValidId(tournamentId) && isValidId(registrationId)
-          && isAdmin()
           && isValidRegistrationDoc(incoming(), tournamentId, registrationId)
           && incoming().id == existing().id
           && incoming().tournamentId == existing().tournamentId
           && incoming().registeredByUid == existing().registeredByUid
           && incoming().createdAt == existing().createdAt
-          && incoming().diff(existing()).affectedKeys().hasOnly([
-            'participantId', 'name', 'teamName', 'username', 'teammateUsername',
-            'rosterMembers', 'checkedInHandles', 'groupName', 'seed', 'gameId',
-            'isTeam', 'assignedSeatIndex', 'updatedAt'
-          ]);
+          && (
+            (
+              isAdmin()
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'participantId', 'name', 'teamName', 'username', 'teammateUsername',
+                'rosterMembers', 'checkedInHandles', 'groupName', 'seed', 'gameId',
+                'isTeam', 'assignedSeatIndex', 'feeStatus', 'paymentMethod',
+                'paymentRef', 'feeConfirmedAt', 'feeVerificationState',
+                'feeVerificationNote', 'feeRejectionReason', 'paymentProofSubmittedAt',
+                'updatedAt'
+              ])
+            )
+            || (
+              isVerifiedOwner(existing().registeredByUid)
+              && existing().feeStatus != 'paid'
+              && incoming().feeStatus == existing().feeStatus
+              && incoming().feeVerificationState == 'under_review'
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'paymentMethod', 'paymentRef', 'feeVerificationState',
+                'feeVerificationNote', 'paymentProofSubmittedAt', 'updatedAt'
+              ])
+            )
+          );
         allow delete: if isValidId(tournamentId) && isValidId(registrationId) && isAdmin();
       }
     }
@@ -562,13 +634,13 @@ service cloud.firestore {
       allow get: if isValidId(messageId)
         && isSignedIn()
         && (
-          existing().channelId == 'team-group'
+          (isVerifiedUser() && existing().channelId == 'team-group')
           || existing().senderUid == request.auth.uid
           || existing().recipientUid == request.auth.uid
         );
       allow list: if isSignedIn()
         && (
-          resource.data.channelId == 'team-group'
+          (isVerifiedUser() && resource.data.channelId == 'team-group')
           || resource.data.senderUid == request.auth.uid
           || resource.data.recipientUid == request.auth.uid
         );
@@ -592,6 +664,63 @@ service cloud.firestore {
         && incoming().text == existing().text
         && incoming().createdAt == existing().createdAt
         && incoming().diff(existing()).affectedKeys().hasOnly(['readBy', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /paymentProofs/{proofId} {
+      allow get: if isValidId(proofId)
+        && isSignedIn()
+        && (existing().submittedByUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn()
+        && (resource.data.submittedByUid == request.auth.uid || isAdmin());
+      allow create: if isValidId(proofId)
+        && isVerifiedUser()
+        && incoming().submittedByUid == request.auth.uid
+        && (incoming().verificationState == 'under_review' || isAdmin())
+        && incoming().createdAt == request.time
+        && isValidPaymentProofDoc(incoming(), proofId)
+        && exists(/databases/$(database)/documents/tournaments/$(incoming().tournamentId));
+      allow update: if isValidId(proofId)
+        && isValidPaymentProofDoc(incoming(), proofId)
+        && incoming().id == existing().id
+        && incoming().tournamentId == existing().tournamentId
+        && incoming().participantId == existing().participantId
+        && incoming().submittedByUid == existing().submittedByUid
+        && incoming().createdAt == existing().createdAt
+        && (
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'paymentMethod', 'paymentRef', 'receiptImageUrl',
+              'verificationState', 'verificationNote', 'updatedAt'
+            ])
+          )
+          || (
+            isVerifiedOwner(existing().submittedByUid)
+            && incoming().verificationState == 'under_review'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'paymentMethod', 'paymentRef', 'receiptImageUrl',
+              'verificationState', 'verificationNote', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(proofId) && isAdmin();
+    }
+
+    match /siteSettings/{settingId} {
+      allow get: if isValidId(settingId);
+      allow list: if false;
+      allow create: if isValidId(settingId)
+        && isAdmin()
+        && isValidSiteSettingDoc(incoming(), settingId);
+      allow update: if isValidId(settingId)
+        && isAdmin()
+        && isValidSiteSettingDoc(incoming(), settingId)
+        && incoming().id == existing().id
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'maintenanceMode', 'maintenanceEndsAtMs', 'maintenanceDurationMs',
+          'maintenanceShowPacman', 'updatedAtMs', 'updatedByUid', 'updatedAt'
+        ]);
       allow delete: if false;
     }
   }

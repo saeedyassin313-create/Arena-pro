@@ -1,21 +1,26 @@
 import { type DragEvent, useEffect, useState } from 'react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   ArrowDown,
   ArrowUp,
   Award,
+  Bot,
   Calendar,
   Check,
   Clock,
   Copy,
   ExternalLink,
+  Eye,
   GripVertical,
   KeyRound,
   Lock,
   LogIn,
   Mail,
+  Percent,
   Phone,
   PlusCircle,
   QrCode,
+  ReceiptText,
   RefreshCw,
   Save,
   Search,
@@ -30,9 +35,15 @@ import {
   Unlock,
   UserCheck,
   Users,
+  Wallet,
+  Wrench,
   X,
 } from 'lucide-react';
-import { computeGroupStandings, getGroupsForTournament } from '../data/seed.ts';
+import {
+  computeGroupStandings,
+  computeTieAggregate,
+  getGroupsForTournament,
+} from '../data/seed.ts';
 import { useLanguage } from '../i18n/LanguageContext.tsx';
 import {
   translateGameInfo,
@@ -40,28 +51,48 @@ import {
   translateLeg,
   translateRoundName,
   translateSchedule,
-  translateSubmissionStatus,
 } from '../i18n/helpers.ts';
 import type {
   AdminPlayerSummary,
   BracketMatch,
   BracketParticipant,
+  ConfirmedBookingRecord,
+  DiscountCodeRecord,
+  FeeStatus,
   GameInfo,
   GameSlug,
   MatchFormatTag,
-  ResultSubmission,
+  PaymentMethod,
   Tournament,
 } from '../types.ts';
-import { buildPlayerEmailTemplate } from '../utils/emailTemplate.ts';
+import {
+  buildPlayerEmailTemplate,
+  buildTeamScheduleEmailTemplate,
+} from '../utils/emailTemplate.ts';
 import type { EmailDispatchTarget } from '../utils/gmailSender.ts';
 import { getTeamCheckInSummary } from '../utils/checkin.ts';
+import {
+  computeTournamentFeeSummary,
+  formatTeamEntryFeeBreakdown,
+  getFeeStatusLabel,
+  getFeeVerificationLabel,
+  getPaymentMethodLabel,
+  isFreeEntryFee,
+} from '../utils/fees.ts';
+import {
+  formatMatchScheduleDisplay,
+  from24HourToPeriod,
+  getDayNameFromDate,
+  getTodayIsoLocal,
+  to24HourFromPeriod,
+} from '../utils/scheduling.ts';
 import {
   buildWhatsappChatUrl,
   isValidEmailAddress,
   normalizeEmail,
 } from '../utils/validation.ts';
 import { AdminCheckinScanner, type CheckInActionResult } from './AdminCheckinScanner.tsx';
-import { SafeImage } from './SafeImage.tsx';
+import { ReceiptPreviewModal } from './Modals.tsx';
 
 type DragPayload =
   | { kind: 'player'; participantId: string }
@@ -79,7 +110,6 @@ interface AdminDashboardViewProps {
   loadingPlayers?: boolean;
   games: GameInfo[];
   tournaments: Tournament[];
-  submissions: ResultSubmission[];
   onVerifyAdmin?: (username: string) => Promise<boolean>;
   onGoogleSignIn?: () => Promise<void>;
   onLockAdmin: () => void;
@@ -93,6 +123,8 @@ interface AdminDashboardViewProps {
     modeTag: MatchFormatTag;
     venueName: string;
     prizePool: string;
+    entryFee?: string;
+    feePaymentNote?: string;
     maxSlots: 4 | 8 | 16 | 32 | 64;
     rulesText: string;
     openImmediately?: boolean;
@@ -106,6 +138,8 @@ interface AdminDashboardViewProps {
       title?: string;
       venueName?: string;
       prizePool?: string;
+      entryFee?: string;
+      feePaymentNote?: string;
       status?: Tournament['status'];
       modeTag?: MatchFormatTag;
       rulesText?: string;
@@ -144,20 +178,59 @@ interface AdminDashboardViewProps {
     tournamentId: string,
     customPrompt?: string
   ) => Promise<{ ok: boolean; summaryAr?: string }>;
+  onGenerateGroupMatches?: (
+    tournamentId: string,
+    mode: 'single' | 'home_away'
+  ) => Promise<boolean>;
   onUpdateMatchSchedule: (
     tournamentId: string,
     matchId: string,
     scheduledAt: string,
-    leg?: BracketMatch['leg']
+    leg?: BracketMatch['leg'],
+    scheduleMeta?: {
+      scheduledDate?: string;
+      scheduledTime?: string;
+      scheduledPeriod?: BracketMatch['scheduledPeriod'];
+      scheduledDay?: string;
+      scheduledAtMs?: number;
+    }
   ) => Promise<{
     mailtoLinks?: { name: string; email: string; url: string }[];
     emailTargets?: EmailDispatchTarget[];
   } | void>;
+  onUpdateRoundSchedule?: (
+    tournamentId: string,
+    roundIndex: number,
+    options: {
+      scheduledAt: string;
+      scheduledDate?: string;
+      scheduledTime?: string;
+      scheduledPeriod?: BracketMatch['scheduledPeriod'];
+      scheduledDay?: string;
+      scheduledAtMs?: number;
+      groupName?: string;
+      leg?: BracketMatch['leg'] | 'all';
+      onlyUnscheduled?: boolean;
+    }
+  ) => Promise<{
+    updatedCount: number;
+    sentCount?: number;
+    mailtoLinks?: { name: string; email: string; url: string }[];
+    emailTargets?: EmailDispatchTarget[];
+  }>;
   onNotifyMatch: (
     tournamentId: string,
     matchId: string
   ) => Promise<{
     ok: boolean;
+    mailtoLinks?: { name: string; email: string; url: string }[];
+    emailTargets?: EmailDispatchTarget[];
+  }>;
+  onNotifyAllSchedules?: (tournamentId: string) => Promise<{
+    ok: boolean;
+    teamsCount?: number;
+    recipientsCount?: number;
+    sentCount?: number;
     mailtoLinks?: { name: string; email: string; url: string }[];
     emailTargets?: EmailDispatchTarget[];
   }>;
@@ -167,7 +240,11 @@ interface AdminDashboardViewProps {
     payload: {
       scoreA: number;
       scoreB: number;
+      penaltyA?: number | null;
+      penaltyB?: number | null;
+      decidedByPenalties?: boolean;
       winnerId?: string | null;
+      tieWinnerId?: string | null;
       autoAiRank?: boolean;
     }
   ) => Promise<{ ok: boolean; aiSummaryAr?: string }>;
@@ -175,7 +252,6 @@ interface AdminDashboardViewProps {
     tournamentId: string,
     customPrompt?: string
   ) => Promise<{ ok: boolean; summaryAr?: string }>;
-  onReviewSubmission: (submissionId: string, decision: 'approved' | 'rejected') => Promise<void>;
   onDeclareWinner: (tournamentId: string, winnerName: string) => Promise<void>;
   onCheckInPlayer: (
     tournamentId: string,
@@ -185,14 +261,57 @@ interface AdminDashboardViewProps {
       action?: 'checkin' | 'undo' | 'toggle';
       resolvedHandle?: string;
       resolvedPlayerCode?: string;
+      markFeePaid?: boolean;
     }
   ) => Promise<CheckInActionResult>;
+  onUpdateParticipantFeeStatus?: (
+    tournamentId: string,
+    participantId: string,
+    payload: {
+      feeStatus: FeeStatus;
+      paymentMethod?: PaymentMethod;
+      paymentRef?: string;
+      rejectProof?: boolean;
+      rejectionReason?: string;
+    }
+  ) => Promise<boolean>;
+  onOpenInvoice?: (invoiceId: string, invoiceRef: string) => void;
+  onEnsureParticipantInvoice?: (
+    tournamentId: string,
+    participantId: string
+  ) => Promise<{ invoiceId: string; invoiceRef: string } | null>;
+  confirmedBookings?: ConfirmedBookingRecord[];
+  discountCodes?: DiscountCodeRecord[];
+  onCreateDiscountCode?: (payload: {
+    discountPercent: number;
+    customCode?: string;
+    maxUses?: number | null;
+    tournamentId?: string | null;
+    note?: string;
+  }) => Promise<DiscountCodeRecord | null>;
+  onToggleDiscountCode?: (id: string, active: boolean) => Promise<void>;
+  onDeleteDiscountCode?: (id: string) => Promise<void>;
+  onAddDummyPlayers?: (
+    tournamentId: string,
+    payload: { count?: number; fillRemaining?: boolean; customNames?: string }
+  ) => Promise<boolean>;
+  onClearDummyPlayers?: (tournamentId: string, participantId?: string) => Promise<boolean>;
+  onSimulateDummyGroupResults?: (
+    tournamentId: string,
+    options?: { groupName?: string; overwriteCompleted?: boolean }
+  ) => Promise<boolean>;
   controlledSection?: AdminSectionTab;
   onSectionChange?: (section: AdminSectionTab) => void;
   gmailConnectedEmail?: string | null;
   onConnectGmailSender?: () => Promise<string | null>;
   onDisconnectGmailSender?: () => void;
   onSendViaGmailOAuth?: (targets: EmailDispatchTarget[]) => Promise<{ sent: number; failed: number }>;
+  maintenanceMode?: boolean;
+  maintenanceEndsAtMs?: number;
+  onToggleMaintenanceMode?: (
+    enabled: boolean,
+    options?: { durationMs?: number; showPacman?: boolean }
+  ) => Promise<void>;
 }
 
 export function AdminDashboardView({
@@ -203,7 +322,6 @@ export function AdminDashboardView({
   loadingPlayers = false,
   games,
   tournaments,
-  submissions,
   onGoogleSignIn,
   onLockAdmin,
   onAddAdminHandle,
@@ -215,29 +333,73 @@ export function AdminDashboardView({
   onUpdateGameRules,
   onUpdateMatchup,
   onAiSchedule,
+  onGenerateGroupMatches,
   onUpdateMatchSchedule,
+  onUpdateRoundSchedule,
   onNotifyMatch,
+  onNotifyAllSchedules,
   onSaveMatchResult,
   onAiDirectMatchups,
-  onReviewSubmission,
   onDeclareWinner,
   onCheckInPlayer,
+  onUpdateParticipantFeeStatus,
+  confirmedBookings = [],
+  discountCodes = [],
+  onCreateDiscountCode,
+  onToggleDiscountCode,
+  onDeleteDiscountCode,
+  onAddDummyPlayers,
+  onClearDummyPlayers,
+  onSimulateDummyGroupResults,
+  onOpenInvoice,
+  onEnsureParticipantInvoice,
   controlledSection,
   onSectionChange,
   gmailConnectedEmail = null,
   onConnectGmailSender,
   onDisconnectGmailSender,
   onSendViaGmailOAuth,
+  maintenanceMode = false,
+  maintenanceEndsAtMs = 0,
+  onToggleMaintenanceMode,
 }: AdminDashboardViewProps) {
   const { lang, isAr } = useLanguage();
+  const prefersReduced = useReducedMotion();
   const [signingInAdmin, setSigningInAdmin] = useState(false);
+  const [togglingMaintenance, setTogglingMaintenance] = useState(false);
+  const [showMaintCountdownModal, setShowMaintCountdownModal] = useState(false);
+  const [maintModalStep, setMaintModalStep] = useState<'timer' | 'untimed_left_prompt'>('timer');
+  const [maintHours, setMaintHours] = useState(0);
+  const [maintMinutes, setMaintMinutes] = useState(15);
+  const [maintSeconds, setMaintSeconds] = useState(0);
+  const [maintNowMs, setMaintNowMs] = useState(() => Date.now());
   const [connectingGmail, setConnectingGmail] = useState(false);
   const [sendingGmailOAuth, setSendingGmailOAuth] = useState(false);
+  const [sendingAllSchedules, setSendingAllSchedules] = useState(false);
   const [pendingGmailConfirm, setPendingGmailConfirm] = useState<{
     matchLabel: string;
     scheduledAt: string;
     targets: EmailDispatchTarget[];
   } | null>(null);
+
+  useEffect(() => {
+    if (!maintenanceMode || !maintenanceEndsAtMs) return;
+    setMaintNowMs(Date.now());
+    const id = window.setInterval(() => setMaintNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [maintenanceMode, maintenanceEndsAtMs]);
+
+  const adminRemainingMs =
+    maintenanceMode && maintenanceEndsAtMs > 0
+      ? Math.max(0, maintenanceEndsAtMs - maintNowMs)
+      : 0;
+  const formatHms = (ms: number) => {
+    const totalSec = Math.max(0, Math.ceil(ms / 1000));
+    const h = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    const s = totalSec % 60;
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  };
 
   // 4 Admin Sections: 1) Booking, 2) Matches & AI Results, 3) QR Check-In, 4) Players & WhatsApp Directory
   const [internalSection, setInternalSection] = useState<AdminSectionTab>(
@@ -260,6 +422,27 @@ export function AdminDashboardView({
   const [playerSearch, setPlayerSearch] = useState('');
   const [copiedPhoneId, setCopiedPhoneId] = useState<string | null>(null);
   const [copiedAllPhones, setCopiedAllPhones] = useState(false);
+  const [copiedInvoiceId, setCopiedInvoiceId] = useState<string | null>(null);
+  const [issuingInvoiceId, setIssuingInvoiceId] = useState<string | null>(null);
+
+  // Admin Discount Code Generator state
+  const [discountPercentInput, setDiscountPercentInput] = useState('25');
+  const [discountCustomCode, setDiscountCustomCode] = useState('');
+  const [discountMaxUses, setDiscountMaxUses] = useState('');
+  const [discountTournamentId, setDiscountTournamentId] = useState('');
+  const [discountNote, setDiscountNote] = useState('');
+  const [generatingDiscount, setGeneratingDiscount] = useState(false);
+  const [discountFormError, setDiscountFormError] = useState<string | null>(null);
+  const [copiedDiscountId, setCopiedDiscountId] = useState<string | null>(null);
+  const [togglingDiscountId, setTogglingDiscountId] = useState<string | null>(null);
+  const [deletingDiscountId, setDeletingDiscountId] = useState<string | null>(null);
+
+  // Admin Virtual / Dummy Players state
+  const [dummyCountInput, setDummyCountInput] = useState('4');
+  const [dummyCustomNames, setDummyCustomNames] = useState('');
+  const [addingDummies, setAddingDummies] = useState(false);
+  const [clearingDummies, setClearingDummies] = useState(false);
+  const [simulatingDummyResults, setSimulatingDummyResults] = useState(false);
 
   // Create Tournament form (Booking Admin) — starts at Round of 32 (8 groups × 4 teams)
   const [title, setTitle] = useState('');
@@ -270,6 +453,8 @@ export function AdminDashboardView({
     isAr ? 'صالة أرينا برو — المعادي' : 'Arena Pro Lounge — Maadi'
   );
   const [prizePool, setPrizePool] = useState(isAr ? '10,000 ج.م' : '10,000 EGP');
+  const [entryFee, setEntryFee] = useState(isAr ? 'مجاني' : 'Free');
+  const [feePaymentNote, setFeePaymentNote] = useState('');
   const maxSlots: 32 = 32;
   const [rulesText, setRulesText] = useState('');
   const [openImmediately, setOpenImmediately] = useState(false);
@@ -279,7 +464,7 @@ export function AdminDashboardView({
 
   // Admin-only Game Rules Editor
   const [selectedGameRuleSlug, setSelectedGameRuleSlug] = useState<GameSlug>(
-    games[0]?.slug || 'pool8'
+    games[0]?.slug || 'ctr'
   );
   const selectedRuleGame =
     games.find((g) => g.slug === selectedGameRuleSlug) || games[0];
@@ -301,6 +486,10 @@ export function AdminDashboardView({
   const [editTitle, setEditTitle] = useState(managedTournament?.title || '');
   const [editLocation, setEditLocation] = useState(managedTournament?.venueName || '');
   const [editPrize, setEditPrize] = useState(managedTournament?.prizePool || '');
+  const [editEntryFee, setEditEntryFee] = useState(managedTournament?.entryFee || 'مجاني');
+  const [editFeePaymentNote, setEditFeePaymentNote] = useState(
+    managedTournament?.feePaymentNote || ''
+  );
   const [editStatus, setEditStatus] = useState<Tournament['status']>(
     managedTournament?.status || 'open'
   );
@@ -311,6 +500,10 @@ export function AdminDashboardView({
     (managedTournament?.rules || []).join('\n')
   );
   const [savingMeta, setSavingMeta] = useState(false);
+  const [updatingFeeParticipantId, setUpdatingFeeParticipantId] = useState<string | null>(null);
+  const [feeFilter, setFeeFilter] = useState<'all' | 'paid' | 'unpaid'>('all');
+  const [previewReceiptParticipant, setPreviewReceiptParticipant] =
+    useState<BracketParticipant | null>(null);
 
   // 2v2 Partner Assignment (Booking Admin)
   const [pairTargetId, setPairTargetId] = useState('');
@@ -318,7 +511,8 @@ export function AdminDashboardView({
 
   // Matches & AI Results Admin state
   const [activeRoundIndex, setActiveRoundIndex] = useState<number>(0);
-  const [adminGroupFilter, setAdminGroupFilter] = useState<string>('all');
+  const [adminGroupFilter, setAdminGroupFilter] = useState<string>('المجموعة أ');
+  const [adminGroupLegFilter, setAdminGroupLegFilter] = useState<'all' | 'ذهاب' | 'عودة'>('all');
   const [aiPrompt, setAiPrompt] = useState('');
   const [aiScheduling, setAiScheduling] = useState(false);
   const [aiSummary, setAiSummary] = useState<string | null>(null);
@@ -328,7 +522,13 @@ export function AdminDashboardView({
   const [aiDirectSummary, setAiDirectSummary] = useState<string | null>(null);
   const [autoAiPlaceOnSave, setAutoAiPlaceOnSave] = useState(true);
 
+  const [generatingGroupMatchesMode, setGeneratingGroupMatchesMode] = useState<
+    'single' | 'home_away' | null
+  >(null);
   const [scheduleDrafts, setScheduleDrafts] = useState<Record<string, string>>({});
+  const [scheduleDateTimeDrafts, setScheduleDateTimeDrafts] = useState<
+    Record<string, { date: string; time24: string }>
+  >({});
   const [savingScheduleId, setSavingScheduleId] = useState<string | null>(null);
   const [notifyingMatchId, setNotifyingMatchId] = useState<string | null>(null);
   const [showEmailPreview, setShowEmailPreview] = useState(false);
@@ -338,9 +538,28 @@ export function AdminDashboardView({
   >({});
 
   const [scoreDrafts, setScoreDrafts] = useState<
-    Record<string, { scoreA: string; scoreB: string; winnerId: string }>
+    Record<
+      string,
+      {
+        scoreA: string;
+        scoreB: string;
+        penaltyA?: string;
+        penaltyB?: string;
+        winnerId: string;
+        tieWinnerId?: string;
+      }
+    >
   >({});
   const [savingResultId, setSavingResultId] = useState<string | null>(null);
+  const [batchScheduleDate, setBatchScheduleDate] = useState<string>(() => getTodayIsoLocal());
+  const [batchScheduleTime24, setBatchScheduleTime24] = useState<string>('20:00');
+  const [batchScheduleLeg, setBatchScheduleLeg] = useState<'all' | 'ذهاب' | 'عودة'>('all');
+  const [batchScheduleOnlyEmpty, setBatchScheduleOnlyEmpty] = useState<boolean>(false);
+  const [savingBatchSchedule, setSavingBatchSchedule] = useState<boolean>(false);
+  const [knockoutRowDrafts, setKnockoutRowDrafts] = useState<
+    Record<number, { date: string; time24: string; leg: 'all' | 'ذهاب' | 'عودة' }>
+  >({});
+  const [savingKnockoutRoundIdx, setSavingKnockoutRoundIdx] = useState<number | null>(null);
 
   // Drag-and-Drop state for groups, player slots, and matchup reordering
   const [dragPayload, setDragPayload] = useState<DragPayload>(null);
@@ -375,26 +594,55 @@ export function AdminDashboardView({
       setEditTitle(managedTournament.title);
       setEditLocation(managedTournament.venueName);
       setEditPrize(managedTournament.prizePool);
+      setEditEntryFee(managedTournament.entryFee || (isAr ? 'مجاني' : 'Free'));
+      setEditFeePaymentNote(managedTournament.feePaymentNote || '');
       setEditStatus(managedTournament.status);
       setEditModeTag(managedTournament.modeTag);
       setEditRulesText((managedTournament.rules || []).join('\n'));
       setAiDirectSummary(managedTournament.lastAiMatchupSummary || null);
 
       const nextSchedules: Record<string, string> = {};
-      const nextScores: Record<string, { scoreA: string; scoreB: string; winnerId: string }> = {};
+      const nextDateTimes: Record<string, { date: string; time24: string }> = {};
+      const nextScores: Record<
+        string,
+        {
+          scoreA: string;
+          scoreB: string;
+          penaltyA?: string;
+          penaltyB?: string;
+          winnerId: string;
+          tieWinnerId?: string;
+        }
+      > = {};
       for (const r of managedTournament.rounds) {
         for (const m of r.matches) {
           nextSchedules[m.id] =
             m.scheduledAt && m.scheduledAt !== 'لم يتحدد' ? m.scheduledAt : '';
+          const t24 = to24HourFromPeriod(m.scheduledTime, m.scheduledPeriod);
+          nextDateTimes[m.id] = {
+            date: m.scheduledDate || '',
+            time24: t24
+              ? `${String(t24.hour24).padStart(2, '0')}:${String(t24.minute).padStart(2, '0')}`
+              : '',
+          };
           nextScores[m.id] = {
             scoreA: m.scoreA !== null ? String(m.scoreA) : '',
             scoreB: m.scoreB !== null ? String(m.scoreB) : '',
+            penaltyA:
+              m.penaltyA !== undefined && m.penaltyA !== null ? String(m.penaltyA) : '',
+            penaltyB:
+              m.penaltyB !== undefined && m.penaltyB !== null ? String(m.penaltyB) : '',
             winnerId: m.winnerId || '',
+            tieWinnerId: m.tieWinnerId || '',
           };
         }
       }
       setScheduleDrafts(nextSchedules);
+      setScheduleDateTimeDrafts(nextDateTimes);
       setScoreDrafts(nextScores);
+      const tGroups = getGroupsForTournament(managedTournament);
+      setAdminGroupFilter(tGroups[0] || 'all');
+      setAdminGroupLegFilter('all');
     }
   }, [managedTournament?.id]);
 
@@ -415,16 +663,59 @@ export function AdminDashboardView({
       }
       return changed ? next : prev;
     });
-    setScoreDrafts((prev) => {
+    setScheduleDateTimeDrafts((prev) => {
       let changed = false;
       const next = { ...prev };
       for (const r of managedTournament.rounds) {
         for (const m of r.matches) {
           if (!(m.id in next)) {
+            const t24 = to24HourFromPeriod(m.scheduledTime, m.scheduledPeriod);
+            next[m.id] = {
+              date: m.scheduledDate || '',
+              time24: t24
+                ? `${String(t24.hour24).padStart(2, '0')}:${String(t24.minute).padStart(2, '0')}`
+                : '',
+            };
+            changed = true;
+          }
+        }
+      }
+      return changed ? next : prev;
+    });
+    setScoreDrafts((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const r of managedTournament.rounds) {
+        for (const m of r.matches) {
+          const existing = next[m.id];
+          if (!existing) {
             next[m.id] = {
               scoreA: m.scoreA !== null ? String(m.scoreA) : '',
               scoreB: m.scoreB !== null ? String(m.scoreB) : '',
+              penaltyA:
+                m.penaltyA !== undefined && m.penaltyA !== null ? String(m.penaltyA) : '',
+              penaltyB:
+                m.penaltyB !== undefined && m.penaltyB !== null ? String(m.penaltyB) : '',
               winnerId: m.winnerId || '',
+              tieWinnerId: m.tieWinnerId || '',
+            };
+            changed = true;
+          } else if (
+            m.status === 'completed' &&
+            m.scoreA !== null &&
+            m.scoreB !== null &&
+            existing.scoreA === '' &&
+            existing.scoreB === ''
+          ) {
+            next[m.id] = {
+              scoreA: String(m.scoreA),
+              scoreB: String(m.scoreB),
+              penaltyA:
+                m.penaltyA !== undefined && m.penaltyA !== null ? String(m.penaltyA) : '',
+              penaltyB:
+                m.penaltyB !== undefined && m.penaltyB !== null ? String(m.penaltyB) : '',
+              winnerId: m.winnerId || '',
+              tieWinnerId: m.tieWinnerId || '',
             };
             changed = true;
           }
@@ -502,7 +793,6 @@ export function AdminDashboardView({
     );
   }
 
-  const pendingSubmissions = submissions.filter((s) => s.status === 'pending');
   const fullCapacityTournaments = tournaments.filter((t) => t.registeredCount >= t.maxSlots);
 
   // Collect all unique Round 1 participants for the selected tournament
@@ -543,12 +833,16 @@ export function AdminDashboardView({
         modeTag,
         venueName,
         prizePool,
+        entryFee: entryFee.trim() || (isAr ? 'مجاني' : 'Free'),
+        feePaymentNote: feePaymentNote.trim() || undefined,
         maxSlots,
         rulesText,
         openImmediately,
       });
       setTitle('');
       setCustomGameName('');
+      setEntryFee(isAr ? 'مجاني' : 'Free');
+      setFeePaymentNote('');
       setRulesText('');
       setOpenImmediately(false);
     } finally {
@@ -574,6 +868,8 @@ export function AdminDashboardView({
         title: editTitle,
         venueName: editLocation,
         prizePool: editPrize,
+        entryFee: editEntryFee.trim() || (isAr ? 'مجاني' : 'Free'),
+        feePaymentNote: editFeePaymentNote.trim(),
         status: editStatus,
         modeTag: editModeTag,
         rulesText: editRulesText,
@@ -646,6 +942,398 @@ export function AdminDashboardView({
         </button>
       </div>
 
+      {/* Global Platform Maintenance Mode Toggle (Accessible to all authorized Admins) */}
+      {onToggleMaintenanceMode && (
+        <div
+          className={`rounded-2xl border p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-colors ${
+            maintenanceMode
+              ? 'bg-rose-950/35 border-rose-500/45'
+              : 'bg-[#0E1222] border-white/[0.08]'
+          }`}
+        >
+          <div className="flex items-start gap-3">
+            <div
+              className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
+                maintenanceMode
+                  ? 'bg-rose-500/20 border-rose-500/45 text-rose-300'
+                  : 'bg-[#22D3EE]/10 border-[#22D3EE]/35 text-[#22D3EE]'
+              }`}
+            >
+              <Wrench className="w-5 h-5" />
+            </div>
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-extrabold text-white">
+                  {isAr ? 'وضع الصيانة الشامل (إغلاق المنصة)' : 'Global Maintenance Mode'}
+                </h2>
+                <span
+                  className={`text-[10px] font-black px-2 py-0.5 rounded-md border ${
+                    maintenanceMode
+                      ? 'bg-rose-500/20 border-rose-400/50 text-rose-200'
+                      : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                  }`}
+                >
+                  {maintenanceMode
+                    ? isAr
+                      ? 'مُفعّل — مغلق على اللاعبين'
+                      : 'ACTIVE — Closed to Players'
+                    : isAr
+                    ? 'متاح للجميع الآن'
+                    : 'LIVE — Open to Everyone'}
+                </span>
+                {maintenanceMode && maintenanceEndsAtMs > 0 && (
+                  <span
+                    dir="ltr"
+                    className="text-[11px] font-mono-num font-black px-2 py-0.5 rounded-md bg-[#070811] border border-[#22D3EE]/50 text-[#22D3EE] inline-flex items-center gap-1"
+                  >
+                    <Clock className="w-3 h-3" />
+                    {formatHms(adminRemainingMs)}
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                {isAr
+                  ? 'عند التفعيل، يتم إغلاق الموقع بالكامل أمام الجميع وتظهر ساعة العد التنازلي على اليسار مع شاشة الصيانة، ثم يفتح الموقع تلقائياً باللوجو عند انتهاء الوقت.'
+                  : 'When enabled, the platform is locked for everyone with the countdown clock on the left, and automatically reopens with the logo reveal when the timer hits zero.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {maintenanceMode && (
+              <button
+                type="button"
+                disabled={togglingMaintenance}
+                onClick={() => {
+                  setMaintModalStep('timer');
+                  setShowMaintCountdownModal(true);
+                }}
+                className="min-h-[44px] px-4 rounded-xl border border-[#22D3EE]/45 bg-[#22D3EE]/10 hover:bg-[#22D3EE]/20 text-[#22D3EE] text-xs font-extrabold flex items-center gap-1.5 transition-colors"
+              >
+                <Clock className="w-4 h-4" />
+                <span>{isAr ? 'تعديل العد التنازلي' : 'Set Timer'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={togglingMaintenance}
+              onClick={async () => {
+                if (!maintenanceMode) {
+                  setMaintModalStep('timer');
+                  setShowMaintCountdownModal(true);
+                  return;
+                }
+                setTogglingMaintenance(true);
+                try {
+                  await onToggleMaintenanceMode(false, { durationMs: 0 });
+                } finally {
+                  setTogglingMaintenance(false);
+                }
+              }}
+              className={`min-h-[44px] px-5 rounded-xl text-xs font-black flex items-center justify-center gap-2 shrink-0 transition-colors ${
+                maintenanceMode
+                  ? 'bg-emerald-400 hover:bg-emerald-300 text-[#070811] shadow-lg shadow-emerald-500/20'
+                  : 'bg-rose-500 hover:bg-rose-400 text-white shadow-lg shadow-rose-500/20'
+              }`}
+            >
+              <Wrench className="w-4 h-4" />
+              <span>
+                {togglingMaintenance
+                  ? isAr
+                    ? 'جاري التحديث...'
+                    : 'Updating...'
+                  : maintenanceMode
+                  ? isAr
+                    ? 'إنهاء الصيانة وفتح الموقع'
+                    : 'Disable Maintenance & Reopen'
+                  : isAr
+                  ? 'تفعيل وضع الصيانة (إغلاق)'
+                  : 'Enable Maintenance Mode'}
+              </span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Maintenance Countdown & Left-Side Prompt Modal */}
+      {showMaintCountdownModal && onToggleMaintenanceMode && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => {
+            if (togglingMaintenance) return;
+            setShowMaintCountdownModal(false);
+            setMaintModalStep('timer');
+          }}
+        >
+          <div
+            dir={isAr ? 'rtl' : 'ltr'}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-2xl bg-[#0E1222] border border-[#22D3EE]/40 p-5 sm:p-6 shadow-2xl space-y-5"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-300 flex items-center justify-center shrink-0">
+                  <Clock className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-extrabold text-white">
+                    {maintModalStep === 'untimed_left_prompt'
+                      ? isAr
+                        ? 'هل عايز يبقى في حاجة على الشمال ولا لا؟'
+                        : 'Want anything on the left side?'
+                      : isAr
+                      ? 'تحديد مدة العد التنازلي لإغلاق الموقع'
+                      : 'Set Maintenance Countdown'}
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    {maintModalStep === 'untimed_left_prompt'
+                      ? isAr
+                        ? 'مفيش عد تنازلي محدد — اختار تحط لعبة PAC-MAN على الشمال أو تخلي الشاشة بدون حاجة.'
+                        : 'No fixed countdown timer — choose whether to show the playable PAC-MAN game on the left or leave it empty.'
+                      : isAr
+                      ? 'حدد الوقت الذي سيتعد تنازلياً حتى إعادة فتح الموقع'
+                      : 'Choose how long the countdown clock runs before reopening'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={togglingMaintenance}
+                onClick={() => {
+                  setShowMaintCountdownModal(false);
+                  setMaintModalStep('timer');
+                }}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors"
+                aria-label={isAr ? 'إغلاق' : 'Close'}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {maintModalStep === 'timer' ? (
+              <>
+                {/* Quick Presets */}
+                <div className="space-y-2">
+                  <div className="text-[11px] font-bold text-slate-300">
+                    {isAr ? 'اختيار سريع' : 'Quick Presets'}
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    {[
+                      { labelAr: '1 دقيقة', labelEn: '1 min', h: 0, m: 1, s: 0 },
+                      { labelAr: '5 دقائق', labelEn: '5 mins', h: 0, m: 5, s: 0 },
+                      { labelAr: '15 دقيقة', labelEn: '15 mins', h: 0, m: 15, s: 0 },
+                      { labelAr: '30 دقيقة', labelEn: '30 mins', h: 0, m: 30, s: 0 },
+                      { labelAr: '1 ساعة', labelEn: '1 hour', h: 1, m: 0, s: 0 },
+                      { labelAr: '2 ساعة', labelEn: '2 hours', h: 2, m: 0, s: 0 },
+                    ].map((preset) => {
+                      const selected =
+                        maintHours === preset.h &&
+                        maintMinutes === preset.m &&
+                        maintSeconds === preset.s;
+                      return (
+                        <button
+                          key={preset.labelEn}
+                          type="button"
+                          onClick={() => {
+                            setMaintHours(preset.h);
+                            setMaintMinutes(preset.m);
+                            setMaintSeconds(preset.s);
+                          }}
+                          className={`py-2 px-2.5 rounded-xl border text-xs font-extrabold transition-colors ${
+                            selected
+                              ? 'bg-[#D4FF00] text-[#070811] border-[#D4FF00]'
+                              : 'bg-[#070811] text-slate-200 border-white/10 hover:border-[#22D3EE]/50'
+                          }`}
+                        >
+                          {isAr ? preset.labelAr : preset.labelEn}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Custom Hours / Minutes / Seconds */}
+                <div className="space-y-2">
+                  <div className="text-[11px] font-bold text-slate-300">
+                    {isAr ? 'أو حدد المدة يدوياً' : 'Or Set Custom Duration'}
+                  </div>
+                  <div dir="ltr" className="grid grid-cols-3 gap-2.5">
+                    <label className="bg-[#070811] border border-white/10 rounded-xl p-2.5 text-center space-y-1">
+                      <span className="block text-[10px] font-bold text-slate-400">
+                        {isAr ? 'ساعات' : 'HOURS'}
+                      </span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={72}
+                        value={maintHours}
+                        onChange={(e) =>
+                          setMaintHours(Math.max(0, Math.min(72, Number(e.target.value) || 0)))
+                        }
+                        className="w-full bg-transparent text-center font-mono-num text-lg font-black text-[#22D3EE] focus:outline-none"
+                      />
+                    </label>
+                    <label className="bg-[#070811] border border-white/10 rounded-xl p-2.5 text-center space-y-1">
+                      <span className="block text-[10px] font-bold text-slate-400">
+                        {isAr ? 'دقائق' : 'MINS'}
+                      </span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={59}
+                        value={maintMinutes}
+                        onChange={(e) =>
+                          setMaintMinutes(Math.max(0, Math.min(59, Number(e.target.value) || 0)))
+                        }
+                        className="w-full bg-transparent text-center font-mono-num text-lg font-black text-[#F02E97] focus:outline-none"
+                      />
+                    </label>
+                    <label className="bg-[#070811] border border-white/10 rounded-xl p-2.5 text-center space-y-1">
+                      <span className="block text-[10px] font-bold text-slate-400">
+                        {isAr ? 'ثواني' : 'SECS'}
+                      </span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={59}
+                        value={maintSeconds}
+                        onChange={(e) =>
+                          setMaintSeconds(Math.max(0, Math.min(59, Number(e.target.value) || 0)))
+                        }
+                        className="w-full bg-transparent text-center font-mono-num text-lg font-black text-[#D4FF00] focus:outline-none"
+                      />
+                    </label>
+                  </div>
+                </div>
+
+                {/* Live Preview */}
+                <div className="rounded-xl bg-[#070811] border border-white/10 px-3.5 py-2.5 flex items-center justify-between text-xs">
+                  <span className="text-slate-400">
+                    {isAr ? 'العد التنازلي سيبدأ من:' : 'Countdown starts at:'}
+                  </span>
+                  <span dir="ltr" className="font-mono-num font-black text-base text-[#22D3EE]">
+                    {`${String(maintHours).padStart(2, '0')}:${String(maintMinutes).padStart(2, '0')}:${String(maintSeconds).padStart(2, '0')}`}
+                  </span>
+                </div>
+
+                {/* Actions */}
+                <div className="space-y-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={
+                      togglingMaintenance || maintHours * 3600 + maintMinutes * 60 + maintSeconds <= 0
+                    }
+                    onClick={async () => {
+                      const totalSec = maintHours * 3600 + maintMinutes * 60 + maintSeconds;
+                      if (totalSec <= 0) return;
+                      setTogglingMaintenance(true);
+                      try {
+                        await onToggleMaintenanceMode(true, {
+                          durationMs: totalSec * 1000,
+                          showPacman: false,
+                        });
+                        setShowMaintCountdownModal(false);
+                        setMaintModalStep('timer');
+                      } finally {
+                        setTogglingMaintenance(false);
+                      }
+                    }}
+                    className="w-full min-h-[44px] rounded-xl bg-rose-500 hover:bg-rose-400 disabled:opacity-50 text-white text-xs font-black flex items-center justify-center gap-2 shadow-lg shadow-rose-500/20 transition-colors"
+                  >
+                    <Wrench className="w-4 h-4" />
+                    <span>
+                      {togglingMaintenance
+                        ? isAr
+                          ? 'جاري إغلاق الموقع...'
+                          : 'Locking Site...'
+                        : maintenanceMode
+                        ? isAr
+                          ? 'تحديث العد التنازلي'
+                          : 'Update Countdown'
+                        : isAr
+                        ? 'إغلاق الموقع وبدء العد التنازلي'
+                        : 'Close Site & Start Countdown'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={togglingMaintenance}
+                    onClick={() => setMaintModalStep('untimed_left_prompt')}
+                    className="w-full min-h-[40px] rounded-xl bg-white/5 hover:bg-white/10 text-slate-200 text-xs font-bold transition-colors"
+                  >
+                    {isAr ? 'إغلاق بدون عد تنازلي محدد' : 'Close Without Fixed Timer'}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <div className="space-y-3 pt-1">
+                <button
+                  type="button"
+                  disabled={togglingMaintenance}
+                  onClick={async () => {
+                    setTogglingMaintenance(true);
+                    try {
+                      await onToggleMaintenanceMode(true, {
+                        durationMs: 0,
+                        showPacman: true,
+                      });
+                      setShowMaintCountdownModal(false);
+                      setMaintModalStep('timer');
+                    } finally {
+                      setTogglingMaintenance(false);
+                    }
+                  }}
+                  className="w-full min-h-[48px] px-4 rounded-xl bg-[#D4FF00] hover:bg-[#E2FF4D] disabled:opacity-50 text-[#070811] text-xs font-black flex items-center justify-center gap-2 shadow-lg transition-colors"
+                >
+                  <span>
+                    {togglingMaintenance
+                      ? isAr
+                        ? 'جاري إغلاق الموقع...'
+                        : 'Locking Site...'
+                      : isAr
+                      ? 'أيوة، حط لعبة PAC-MAN على الشمال'
+                      : 'Yes, Show Playable PAC-MAN on Left'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={togglingMaintenance}
+                  onClick={async () => {
+                    setTogglingMaintenance(true);
+                    try {
+                      await onToggleMaintenanceMode(true, {
+                        durationMs: 0,
+                        showPacman: false,
+                      });
+                      setShowMaintCountdownModal(false);
+                      setMaintModalStep('timer');
+                    } finally {
+                      setTogglingMaintenance(false);
+                    }
+                  }}
+                  className="w-full min-h-[44px] px-4 rounded-xl bg-[#070811] hover:bg-white/10 border border-white/15 disabled:opacity-50 text-slate-200 text-xs font-bold flex items-center justify-center transition-colors"
+                >
+                  {isAr
+                    ? 'لأ، بدون حاجة (شاشة الصيانة فقط)'
+                    : 'No, Nothing on Left (Maintenance Screen Only)'}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={togglingMaintenance}
+                  onClick={() => setMaintModalStep('timer')}
+                  className="w-full min-h-[36px] rounded-xl text-slate-400 hover:text-white text-xs font-bold transition-colors"
+                >
+                  {isAr ? 'رجوع لاختيار عد تنازلي' : 'Back to Countdown Timer'}
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Dedicated 4-Section Switcher */}
       <div
         role="tablist"
@@ -706,7 +1394,7 @@ export function AdminDashboardView({
             <Swords className="w-5 h-5 shrink-0" />
             <div className="min-w-0">
               <div className="text-sm font-bold truncate">
-                {isAr ? '2. إدارة الماتشات والنتائج (AI)' : '2. Matches & AI Results'}
+                {isAr ? '2. إدارة الماتشات والنتائج' : '2. Matches & Results'}
               </div>
               <div
                 className={`text-[11px] truncate ${
@@ -714,7 +1402,7 @@ export function AdminDashboardView({
                 }`}
               >
                 {isAr
-                  ? 'المجموعات، المواجهات، المواعيد'
+                  ? 'المجموعات، الماتشات، المواعيد'
                   : 'Groups, knockouts & schedules'}
               </div>
             </div>
@@ -731,8 +1419,8 @@ export function AdminDashboardView({
                 ? `${fullCapacityTournaments.length} مكتمل`
                 : `${fullCapacityTournaments.length} Full`
               : isAr
-              ? `${pendingSubmissions.length} مراجعة`
-              : `${pendingSubmissions.length} Review`}
+              ? `${tournaments.length} بطولة`
+              : `${tournaments.length} Live`}
           </span>
         </button>
 
@@ -869,8 +1557,8 @@ export function AdminDashboardView({
               </h2>
               <p className="text-xs text-slate-400 mt-0.5">
                 {isAr
-                  ? 'تبدأ أي بطولة جديدة بحالة (التسجيل مغلق). وعندما يكتمل عدد المقاعد تلقائياً، تُغلق بطاقة الحجز وتُفتح البطولة ومواجهاتها المباشرة في قسم «إدارة الماتشات والنتائج».'
-                  : 'New tournaments start closed by default. Once slots fill up, booking closes automatically and direct matchups unlock in the Matches & AI Results panel.'}
+                  ? 'تبدأ أي بطولة جديدة بحالة (التسجيل مغلق). وعندما يكتمل عدد المقاعد تلقائياً، تُغلق بطاقة الحجز وتُفتح البطولة وماتشاتها في قسم «إدارة الماتشات والنتائج».'
+                  : 'New tournaments start closed by default. Once slots fill up, booking closes automatically and matches unlock in the Matches & Results panel.'}
               </p>
             </div>
 
@@ -909,6 +1597,15 @@ export function AdminDashboardView({
                               {isAr
                                 ? `${t.registeredCount}/${t.maxSlots} مقعد`
                                 : `${t.registeredCount}/${t.maxSlots} slots`}
+                            </span>
+                            <span>·</span>
+                            <span
+                              className={`font-semibold ${
+                                isFreeEntryFee(t.entryFee) ? 'text-emerald-300' : 'text-amber-300'
+                              }`}
+                            >
+                              {isAr ? 'الاشتراك:' : 'Fee:'}{' '}
+                              {formatTeamEntryFeeBreakdown(t.entryFee, t.modeTag, isAr)}
                             </span>
                           </div>
                         </div>
@@ -985,6 +1682,8 @@ export function AdminDashboardView({
                                 modeTag: t.modeTag,
                                 venueName: t.venueName,
                                 prizePool: t.prizePool,
+                                entryFee: t.entryFee,
+                                feePaymentNote: t.feePaymentNote,
                                 maxSlots: t.maxSlots,
                                 rulesText: t.rules.join('\n'),
                               })
@@ -1169,6 +1868,62 @@ export function AdminDashboardView({
                     </div>
                   </div>
 
+                  {/* Entry Fee & Payment Note */}
+                  <div className="bg-[#070811] border border-amber-500/25 rounded-xl p-3.5 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
+                        <Wallet className="w-3.5 h-3.5" />
+                        <span>{isAr ? 'رسوم الاشتراك في البطولة' : 'Tournament Entry Fee'}</span>
+                      </label>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {(isAr
+                          ? ['مجاني', '50 ج.م', '100 ج.م', '150 ج.م', '200 ج.م']
+                          : ['Free', '50 EGP', '100 EGP', '150 EGP', '200 EGP']
+                        ).map((preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => setEntryFee(preset)}
+                            className={`px-2 py-1 rounded-lg text-[10px] font-bold border transition-colors ${
+                              entryFee === preset
+                                ? 'bg-amber-400 text-[#070811] border-amber-300'
+                                : 'bg-[#0E1222] text-slate-300 border-white/10 hover:border-amber-400/40'
+                            }`}
+                          >
+                            {preset}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <input
+                        type="text"
+                        value={entryFee}
+                        onChange={(e) => setEntryFee(e.target.value)}
+                        placeholder={isAr ? 'مثال: 50 ج.م (للفرد) أو مجاني' : 'e.g., 50 EGP (per player) or Free'}
+                        className="w-full min-h-[42px] bg-[#0E1222] border border-white/10 rounded-xl px-3 text-xs text-white focus:outline-none focus:border-amber-300"
+                      />
+                      <input
+                        type="text"
+                        value={feePaymentNote}
+                        onChange={(e) => setFeePaymentNote(e.target.value)}
+                        placeholder={
+                          isAr
+                            ? 'ملاحظة التحويل (تحويل فودافون كاش / إنستاباي على 01094568666)'
+                            : 'Transfer note (Vodafone Cash / InstaPay to 01094568666)'
+                        }
+                        className="w-full min-h-[42px] bg-[#0E1222] border border-white/10 rounded-xl px-3 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-300"
+                      />
+                    </div>
+                    {modeTag !== '1v1' && !isFreeEntryFee(entryFee) && (
+                      <p className="text-[11px] text-amber-200/90">
+                        {isAr
+                          ? `سيتم تحصيل إجمالي الفريق تلقائياً عند الدفع: ${formatTeamEntryFeeBreakdown(entryFee, modeTag, true)}`
+                          : `Team total charged automatically at checkout: ${formatTeamEntryFeeBreakdown(entryFee, modeTag, false)}`}
+                      </p>
+                    )}
+                  </div>
+
                   <div>
                     <label className="block text-xs text-slate-400 mb-1">
                       {isAr ? 'قوانين البطولة — تحددها الإدارة فقط (سطر لكل قاعدة)' : 'Tournament Rules — Admin Only (One rule per line)'}
@@ -1309,6 +2064,39 @@ export function AdminDashboardView({
                         <option value="ongoing">{isAr ? 'جارية' : 'Ongoing'}</option>
                         <option value="completed">{isAr ? 'منتهية' : 'Completed'}</option>
                       </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">
+                        {isAr ? 'رسوم الاشتراك (للفرد)' : 'Entry Fee (Per Player)'}
+                      </label>
+                      <input
+                        type="text"
+                        value={editEntryFee}
+                        onChange={(e) => setEditEntryFee(e.target.value)}
+                        placeholder={isAr ? 'مثال: 50 ج.م أو مجاني' : 'e.g., 50 EGP or Free'}
+                        className="w-full min-h-[44px] bg-[#070811] border border-white/10 rounded-xl px-3 text-xs text-amber-300 font-bold focus:outline-none focus:border-amber-300"
+                      />
+                      {editModeTag !== '1v1' && !isFreeEntryFee(editEntryFee) && (
+                        <p className="text-[10px] text-amber-200/85 mt-1">
+                          {formatTeamEntryFeeBreakdown(editEntryFee, editModeTag, isAr)}
+                        </p>
+                      )}
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">
+                        {isAr ? 'تعليمات سداد الرسوم (اختياري)' : 'Fee Payment Note (Optional)'}
+                      </label>
+                      <input
+                        type="text"
+                        value={editFeePaymentNote}
+                        onChange={(e) => setEditFeePaymentNote(e.target.value)}
+                        placeholder={
+                          isAr
+                            ? 'فودافون كاش أو إنستاباي على 01094568666'
+                            : 'Vodafone Cash or InstaPay to 01094568666'
+                        }
+                        className="w-full min-h-[44px] bg-[#070811] border border-white/10 rounded-xl px-3 text-xs text-white focus:outline-none focus:border-amber-300"
+                      />
                     </div>
                   </div>
 
@@ -1558,6 +2346,975 @@ export function AdminDashboardView({
                 </section>
               )}
 
+              {/* Virtual / Dummy Players Control Card */}
+              {managedTournament && (onAddDummyPlayers || onClearDummyPlayers) && (() => {
+                const dummyCount = allRound0Participants.filter((p) => p.isDummy).length;
+                const remainingSlots = Math.max(
+                  0,
+                  managedTournament.maxSlots - managedTournament.registeredCount
+                );
+                return (
+                  <section className="bg-[#0E1222] border border-[#22D3EE]/25 rounded-2xl p-6 space-y-4">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <h2 className="text-base font-bold text-white flex items-center gap-2">
+                          <Bot className="w-4 h-4 text-[#22D3EE]" />
+                          <span>
+                            {isAr ? 'لاعبون وهميون للتجربة والقرعة' : 'Virtual / Dummy Players'}
+                          </span>
+                        </h2>
+                        <p className="text-xs text-slate-400 mt-0.5">
+                          {managedTournament.title} ·{' '}
+                          <span className="font-mono-num text-[#22D3EE]">
+                            {isAr
+                              ? `متاح ${remainingSlots} مقعد`
+                              : `${remainingSlots} open slots`}
+                          </span>
+                        </p>
+                      </div>
+                      <span className="text-[11px] font-bold font-mono-num px-2.5 py-1 rounded-md border bg-[#070811] border-white/10 text-slate-200 shrink-0">
+                        {isAr ? `${dummyCount} وهمي` : `${dummyCount} dummy`}
+                      </span>
+                    </div>
+
+                    {/* Quick Count Presets */}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {[1, 2, 4, 8].map((qty) => {
+                        const active = Number(dummyCountInput) === qty;
+                        return (
+                          <button
+                            key={qty}
+                            type="button"
+                            disabled={remainingSlots === 0}
+                            onClick={() => setDummyCountInput(String(qty))}
+                            className={`min-h-[34px] px-3 rounded-lg text-xs font-extrabold font-mono-num border transition-colors ${
+                              active
+                                ? 'bg-[#22D3EE] text-[#070811] border-[#22D3EE]'
+                                : 'bg-[#070811] text-slate-200 border-white/10 hover:border-[#22D3EE]/50 disabled:opacity-40'
+                            }`}
+                          >
+                            +{qty}
+                          </button>
+                        );
+                      })}
+                      {onAddDummyPlayers && remainingSlots > 0 && (
+                        <button
+                          type="button"
+                          disabled={addingDummies || clearingDummies}
+                          onClick={async () => {
+                            setAddingDummies(true);
+                            try {
+                              await onAddDummyPlayers(managedTournament.id, {
+                                fillRemaining: true,
+                                customNames: dummyCustomNames.trim() || undefined,
+                              });
+                              setDummyCustomNames('');
+                            } finally {
+                              setAddingDummies(false);
+                            }
+                          }}
+                          className="min-h-[34px] px-3 rounded-lg text-xs font-extrabold border border-[#D4FF00]/45 bg-[#D4FF00]/10 hover:bg-[#D4FF00]/20 text-[#D4FF00] transition-colors"
+                        >
+                          {isAr
+                            ? `ملء المتاح (${remainingSlots})`
+                            : `Fill All (${remainingSlots})`}
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-300 mb-1">
+                          {isAr ? 'العدد' : 'Count'}
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={Math.max(1, remainingSlots)}
+                          dir="ltr"
+                          value={dummyCountInput}
+                          onChange={(e) => setDummyCountInput(e.target.value)}
+                          className="w-full min-h-[40px] bg-[#070811] border border-white/10 rounded-xl px-3 text-xs text-white font-mono-num text-left focus:outline-none focus:border-[#22D3EE]"
+                        />
+                      </div>
+                      <div className="sm:col-span-2">
+                        <label className="block text-[11px] font-bold text-slate-300 mb-1">
+                          {isAr
+                            ? 'أسماء مخصصة (اختياري — بفاصلة أو سطر)'
+                            : 'Custom Names (Optional)'}
+                        </label>
+                        <input
+                          type="text"
+                          value={dummyCustomNames}
+                          onChange={(e) => setDummyCustomNames(e.target.value)}
+                          placeholder={
+                            isAr ? 'مثال: صقر، نمر، فهد...' : 'e.g., Falcons, Tigers...'
+                          }
+                          className="w-full min-h-[40px] bg-[#070811] border border-white/10 rounded-xl px-3 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-[#22D3EE]"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {onAddDummyPlayers && (
+                        <button
+                          type="button"
+                          disabled={
+                            addingDummies || clearingDummies || remainingSlots === 0
+                          }
+                          onClick={async () => {
+                            const parsedCount = Math.max(
+                              1,
+                              Math.min(64, Math.floor(Number(dummyCountInput) || 1))
+                            );
+                            setAddingDummies(true);
+                            try {
+                              const ok = await onAddDummyPlayers(managedTournament.id, {
+                                count: dummyCustomNames.trim() ? undefined : parsedCount,
+                                customNames: dummyCustomNames.trim() || undefined,
+                              });
+                              if (ok) setDummyCustomNames('');
+                            } finally {
+                              setAddingDummies(false);
+                            }
+                          }}
+                          className="flex-1 min-h-[42px] px-4 rounded-xl bg-[#22D3EE] hover:bg-[#38BDF8] disabled:opacity-45 text-[#070811] text-xs font-black inline-flex items-center justify-center gap-2 transition-colors"
+                        >
+                          <Bot className="w-4 h-4" />
+                          <span>
+                            {addingDummies
+                              ? isAr
+                                ? 'جاري الإضافة...'
+                                : 'Adding...'
+                              : isAr
+                              ? 'إضافة لاعبين وهميين'
+                              : 'Add Dummy Players'}
+                          </span>
+                        </button>
+                      )}
+
+                      {onClearDummyPlayers && dummyCount > 0 && (
+                        <button
+                          type="button"
+                          disabled={clearingDummies || addingDummies || simulatingDummyResults}
+                          onClick={async () => {
+                            setClearingDummies(true);
+                            try {
+                              await onClearDummyPlayers(managedTournament.id);
+                            } finally {
+                              setClearingDummies(false);
+                            }
+                          }}
+                          className="min-h-[42px] px-3.5 rounded-xl border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 disabled:opacity-45 text-rose-300 text-xs font-bold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>
+                            {clearingDummies
+                              ? isAr
+                                ? 'جاري الحذف...'
+                                : 'Clearing...'
+                              : isAr
+                              ? `حذف الوهميين (${dummyCount})`
+                              : `Clear Dummies (${dummyCount})`}
+                          </span>
+                        </button>
+                      )}
+
+                      {onSimulateDummyGroupResults && dummyCount > 0 && (
+                        <button
+                          type="button"
+                          disabled={simulatingDummyResults || addingDummies || clearingDummies}
+                          onClick={async () => {
+                            setSimulatingDummyResults(true);
+                            try {
+                              await onSimulateDummyGroupResults(managedTournament.id, {
+                                groupName: 'all',
+                              });
+                            } finally {
+                              setSimulatingDummyResults(false);
+                            }
+                          }}
+                          className="w-full min-h-[42px] px-4 rounded-xl border border-[#D4FF00]/45 bg-[#D4FF00]/12 hover:bg-[#D4FF00]/20 disabled:opacity-45 text-[#D4FF00] text-xs font-black inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+                        >
+                          <Sparkles className="w-4 h-4" />
+                          <span>
+                            {simulatingDummyResults
+                              ? isAr
+                                ? 'جاري إضافة النتائج الوهمية...'
+                                : 'Simulating Group Results...'
+                              : isAr
+                              ? 'إضافة نتائج وهمية لماتشات المجموعات'
+                              : 'Add Dummy Group Match Results'}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  </section>
+                );
+              })()}
+
+              {/* Entry Fee Collection & Payment Verification (Paid vs Unpaid Roster) */}
+              {managedTournament && (() => {
+                const feeSummary = computeTournamentFeeSummary(managedTournament);
+                const filteredFeeParticipants = feeSummary.participants.filter((p) => {
+                  const settled = feeSummary.isFree || p.feeStatus === 'paid' || p.feeStatus === 'waived';
+                  if (feeFilter === 'paid') return settled;
+                  if (feeFilter === 'unpaid') return !settled;
+                  return true;
+                });
+                return (
+                  <section className="bg-[#0E1222] border border-amber-500/25 rounded-2xl p-6 space-y-4">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <h2 className="text-base font-bold text-white flex items-center gap-2">
+                          <Wallet className="w-4 h-4 text-amber-400" />
+                          <span>
+                            {isAr ? 'كشف الدفع والتحقق من الإيصالات' : 'Entry Fee & Receipt Verification'}
+                          </span>
+                        </h2>
+                        <p className="text-xs text-slate-400 mt-0.5">
+                          {managedTournament.title} ·{' '}
+                          <strong className="text-amber-300">
+                            {formatTeamEntryFeeBreakdown(
+                              managedTournament.entryFee,
+                              managedTournament.modeTag,
+                              isAr
+                            )}
+                          </strong>
+                        </p>
+                      </div>
+                      <span
+                        className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border shrink-0 ${
+                          feeSummary.isFree
+                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                            : 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                        }`}
+                      >
+                        {feeSummary.isFree
+                          ? isAr
+                            ? 'بطولة مجانية'
+                            : 'Free Entry'
+                          : isAr
+                          ? `${feeSummary.paidCount}/${feeSummary.totalEntrants} مدفوع`
+                          : `${feeSummary.paidCount}/${feeSummary.totalEntrants} Paid`}
+                      </span>
+                    </div>
+
+                    {!feeSummary.isFree && (
+                      <>
+                        <div className="grid grid-cols-3 gap-2 text-center">
+                          <div className="bg-[#070811] border border-white/10 rounded-xl p-2.5">
+                            <div className="text-[10px] text-slate-400">
+                              {isAr ? 'دفعوا' : 'Paid'}
+                            </div>
+                            <div className="text-base font-extrabold font-mono-num text-emerald-400 mt-0.5">
+                              {feeSummary.paidCount}
+                            </div>
+                          </div>
+                          <div className="bg-[#070811] border border-white/10 rounded-xl p-2.5">
+                            <div className="text-[10px] text-slate-400">
+                              {isAr ? 'لم يدفعوا / مراجعة' : 'Unpaid / Review'}
+                            </div>
+                            <div className="text-base font-extrabold font-mono-num text-amber-300 mt-0.5">
+                              {feeSummary.pendingCount}
+                            </div>
+                          </div>
+                          <div className="bg-[#070811] border border-white/10 rounded-xl p-2.5">
+                            <div className="text-[10px] text-slate-400">
+                              {isAr ? 'المحصّل' : 'Collected'}
+                            </div>
+                            <div className="text-sm font-extrabold font-mono-num text-[#D4FF00] mt-0.5">
+                              {feeSummary.unitAmount > 0
+                                ? `${feeSummary.collectedAmount.toLocaleString()} ${isAr ? 'ج.م' : 'EGP'}`
+                                : `${feeSummary.paidCount}`}
+                            </div>
+                          </div>
+                        </div>
+
+                        {(() => {
+                          const onlineConfirmed = confirmedBookings.filter(
+                            (b) => b.tournamentId === managedTournament.id
+                          );
+                          if (onlineConfirmed.length === 0) return null;
+                          return (
+                            <div className="rounded-xl bg-[#22D3EE]/10 border border-[#22D3EE]/35 px-3.5 py-2 flex items-center justify-between gap-2 text-xs">
+                              <span className="font-bold text-[#22D3EE]">
+                                {isAr
+                                  ? 'حجوزات فواتيرك المؤكدة (API v3):'
+                                  : 'Fawaterak Verified Bookings (API v3):'}
+                              </span>
+                              <span className="font-mono-num font-black text-white">
+                                {onlineConfirmed.length}
+                              </span>
+                            </div>
+                          );
+                        })()}
+
+                        {/* Paid vs Unpaid Filter Tabs */}
+                        <div className="grid grid-cols-3 gap-1 p-1 bg-[#070811] border border-white/10 rounded-xl">
+                          {[
+                            {
+                              key: 'all' as const,
+                              label: isAr
+                                ? `الكل (${feeSummary.totalEntrants})`
+                                : `All (${feeSummary.totalEntrants})`,
+                            },
+                            {
+                              key: 'paid' as const,
+                              label: isAr
+                                ? `دفعوا ✓ (${feeSummary.paidCount + feeSummary.waivedCount})`
+                                : `Paid ✓ (${feeSummary.paidCount + feeSummary.waivedCount})`,
+                            },
+                            {
+                              key: 'unpaid' as const,
+                              label: isAr
+                                ? `لم يدفعوا (${feeSummary.pendingCount})`
+                                : `Unpaid (${feeSummary.pendingCount})`,
+                            },
+                          ].map((tab) => (
+                            <button
+                              key={tab.key}
+                              type="button"
+                              onClick={() => setFeeFilter(tab.key)}
+                              className={`min-h-[32px] px-2 rounded-lg text-[11px] font-bold transition-colors ${
+                                feeFilter === tab.key
+                                  ? 'bg-[#D4FF00] text-[#070811]'
+                                  : 'text-slate-300 hover:text-white'
+                              }`}
+                            >
+                              {tab.label}
+                            </button>
+                          ))}
+                        </div>
+                      </>
+                    )}
+
+                    {filteredFeeParticipants.length === 0 ? (
+                      <div className="bg-[#070811] border border-white/[0.06] rounded-xl p-4 text-center text-xs text-slate-400">
+                        {feeSummary.participants.length === 0
+                          ? isAr
+                            ? 'لا يوجد مسجلون في هذه البطولة بعد.'
+                            : 'No registered participants in this tournament yet.'
+                          : isAr
+                          ? 'لا يوجد مشاركون مطابقون لهذا الفلتر.'
+                          : 'No participants match this filter.'}
+                      </div>
+                    ) : (
+                      <div className="space-y-2 max-h-[380px] overflow-y-auto pe-1">
+                        {filteredFeeParticipants.map((p) => {
+                          const isPaid = p.feeStatus === 'paid';
+                          const isWaived = feeSummary.isFree || p.feeStatus === 'waived';
+                          const isRejected = !isPaid && !isWaived && p.feeVerificationState === 'rejected';
+                          const isUnderReview = !isPaid && !isWaived && p.feeVerificationState === 'under_review';
+                          const busy = updatingFeeParticipantId === p.id;
+                          return (
+                            <div
+                              key={p.id}
+                              className={`bg-[#070811] border rounded-xl p-3 space-y-2 ${
+                                isPaid || isWaived
+                                  ? 'border-emerald-500/25'
+                                  : isRejected
+                                  ? 'border-rose-500/35'
+                                  : isUnderReview
+                                  ? 'border-[#22D3EE]/35'
+                                  : 'border-white/10'
+                              }`}
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="min-w-0 flex-1">
+                                  <div className="text-xs font-bold text-white truncate flex flex-wrap items-center gap-1.5">
+                                    <span className="truncate">{p.teamName || p.name}</span>
+                                    <span className="font-mono-num text-[11px] text-slate-400">
+                                      (@{p.username})
+                                    </span>
+                                    {p.isDummy && (
+                                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#22D3EE]/15 border border-[#22D3EE]/35 text-[#22D3EE] shrink-0">
+                                        {isAr ? 'وهمي' : 'Virtual'}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-[10px] text-slate-400 mt-0.5 flex flex-wrap items-center gap-1.5">
+                                    <span
+                                      className={`font-bold ${
+                                        isPaid
+                                          ? 'text-emerald-300'
+                                          : isWaived
+                                          ? 'text-[#22D3EE]'
+                                          : isRejected
+                                          ? 'text-rose-300'
+                                          : 'text-amber-300'
+                                      }`}
+                                    >
+                                      {getFeeStatusLabel(
+                                        p.feeStatus,
+                                        managedTournament.entryFee,
+                                        isAr
+                                      )}
+                                    </span>
+                                    {!feeSummary.isFree && (
+                                      <>
+                                        <span>·</span>
+                                        <span className="text-slate-300">
+                                          {getFeeVerificationLabel(
+                                            p.feeVerificationState,
+                                            p.feeStatus,
+                                            managedTournament.entryFee,
+                                            isAr
+                                          )}
+                                        </span>
+                                        <span>·</span>
+                                        <span>{getPaymentMethodLabel(p.paymentMethod, isAr)}</span>
+                                      </>
+                                    )}
+                                    {p.paymentRef && (
+                                      <>
+                                        <span>·</span>
+                                        <span className="font-mono-num text-[#22D3EE]">
+                                          {p.paymentRef}
+                                        </span>
+                                      </>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {p.paymentProofUrl && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setPreviewReceiptParticipant(p)}
+                                    className="min-h-[32px] px-2.5 rounded-lg bg-[#0E1222] border border-[#22D3EE]/40 hover:border-[#22D3EE] text-[#22D3EE] text-[10px] font-bold flex items-center gap-1.5 shrink-0"
+                                  >
+                                    <img
+                                      src={p.paymentProofUrl}
+                                      alt={isAr ? 'إيصال' : 'Receipt'}
+                                      className="w-5 h-5 rounded object-cover"
+                                    />
+                                    <Eye className="w-3 h-3" />
+                                    <span>{isAr ? 'فحص الإيصال' : 'Inspect'}</span>
+                                  </button>
+                                )}
+                              </div>
+
+                              {(p.feeVerificationNote || p.feeRejectionReason) && !feeSummary.isFree && (
+                                <div className="text-[10px] text-slate-300 bg-[#0E1222] border border-white/[0.06] rounded-lg px-2.5 py-1.5">
+                                  {isRejected && p.feeRejectionReason
+                                    ? `${isAr ? 'سبب الرفض: ' : 'Rejected: '}${p.feeRejectionReason}`
+                                    : p.feeVerificationNote}
+                                </div>
+                              )}
+
+                              {!feeSummary.isFree && onUpdateParticipantFeeStatus && (
+                                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={async () => {
+                                      setUpdatingFeeParticipantId(p.id);
+                                      try {
+                                        await onUpdateParticipantFeeStatus(
+                                          managedTournament.id,
+                                          p.id,
+                                          { feeStatus: isPaid ? 'pending' : 'paid' }
+                                        );
+                                      } finally {
+                                        setUpdatingFeeParticipantId(null);
+                                      }
+                                    }}
+                                    className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-bold transition-colors ${
+                                      isPaid
+                                        ? 'bg-white/5 hover:bg-amber-500/20 text-slate-300 hover:text-amber-200 border border-white/10'
+                                        : 'bg-emerald-500 hover:bg-emerald-400 text-[#070811]'
+                                    }`}
+                                  >
+                                    {isPaid
+                                      ? isAr
+                                        ? 'إلغاء الدفع'
+                                        : 'Undo'
+                                      : isAr
+                                      ? 'اعتماد الدفع ✓'
+                                      : 'Approve Paid ✓'}
+                                  </button>
+
+                                  {!isPaid && !isWaived && (
+                                    <>
+                                      {(p.paymentProofUrl || p.paymentRef || isUnderReview) && (
+                                        <button
+                                          type="button"
+                                          disabled={busy}
+                                          onClick={() => setPreviewReceiptParticipant(p)}
+                                          className="min-h-[30px] px-2.5 rounded-lg border border-rose-500/40 text-rose-300 hover:bg-rose-500/15 text-[10px] font-bold"
+                                        >
+                                          {isAr ? 'رفض الإيصال ✗' : 'Reject ✗'}
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={async () => {
+                                          setUpdatingFeeParticipantId(p.id);
+                                          try {
+                                            await onUpdateParticipantFeeStatus(
+                                              managedTournament.id,
+                                              p.id,
+                                              { feeStatus: 'waived' }
+                                            );
+                                          } finally {
+                                            setUpdatingFeeParticipantId(null);
+                                          }
+                                        }}
+                                        className="min-h-[30px] px-2 rounded-lg border border-[#22D3EE]/35 text-[#22D3EE] hover:bg-[#22D3EE]/10 text-[10px] font-bold"
+                                      >
+                                        {isAr ? 'إعفاء' : 'Waive'}
+                                      </button>
+                                    </>
+                                  )}
+
+                                  <button
+                                    type="button"
+                                    disabled={issuingInvoiceId === p.id}
+                                    onClick={async () => {
+                                      let creds =
+                                        p.invoiceId && p.invoiceRef
+                                          ? { invoiceId: p.invoiceId, invoiceRef: p.invoiceRef }
+                                          : null;
+                                      if (!creds && onEnsureParticipantInvoice) {
+                                        setIssuingInvoiceId(p.id);
+                                        try {
+                                          creds = await onEnsureParticipantInvoice(
+                                            managedTournament.id,
+                                            p.id
+                                          );
+                                        } finally {
+                                          setIssuingInvoiceId(null);
+                                        }
+                                      }
+                                      if (creds) {
+                                        const url = `${window.location.origin}/invoice/${creds.invoiceId}/${creds.invoiceRef}`;
+                                        if (navigator.clipboard) {
+                                          navigator.clipboard.writeText(url).catch(() => {});
+                                        }
+                                        setCopiedInvoiceId(p.id);
+                                        window.setTimeout(
+                                          () =>
+                                            setCopiedInvoiceId((prev) =>
+                                              prev === p.id ? null : prev
+                                            ),
+                                          2000
+                                        );
+                                      }
+                                    }}
+                                    className={`min-h-[30px] px-2.5 rounded-lg border text-[10px] font-bold inline-flex items-center gap-1 transition-colors ${
+                                      copiedInvoiceId === p.id
+                                        ? 'bg-emerald-500/20 border-emerald-500/45 text-emerald-300'
+                                        : 'border-white/15 bg-[#0E1222] text-slate-200 hover:border-[#D4FF00]/50 hover:text-[#D4FF00]'
+                                    }`}
+                                  >
+                                    {copiedInvoiceId === p.id ? (
+                                      <Check className="w-3 h-3" />
+                                    ) : (
+                                      <Copy className="w-3 h-3" />
+                                    )}
+                                    <span>
+                                      {copiedInvoiceId === p.id
+                                        ? isAr
+                                          ? 'تم نسخ الفاتورة ✓'
+                                          : 'Invoice Copied ✓'
+                                        : isAr
+                                        ? 'نسخ رابط الفاتورة'
+                                        : 'Copy Invoice Link'}
+                                    </span>
+                                  </button>
+
+                                  {p.invoiceId && p.invoiceRef && onOpenInvoice && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onOpenInvoice(p.invoiceId!, p.invoiceRef!)}
+                                      className="min-h-[30px] px-2.5 rounded-lg border border-[#D4FF00]/35 bg-[#D4FF00]/10 hover:bg-[#D4FF00]/20 text-[#D4FF00] text-[10px] font-bold inline-flex items-center gap-1 transition-colors"
+                                    >
+                                      <ReceiptText className="w-3 h-3" />
+                                      <span>#{p.invoiceId}</span>
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </section>
+                );
+              })()}
+
+              {/* Admin Percentage Discount Code Generator (Generate Code) */}
+              <section className="bg-[#0E1222] border border-[#D4FF00]/25 rounded-2xl p-6 space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                    <Percent className="w-4 h-4 text-[#D4FF00]" />
+                    <span>
+                      {isAr
+                        ? 'توليد أكواد الخصم (Generate Code)'
+                        : 'Generate Discount Codes (%)'}
+                    </span>
+                  </h3>
+                  <span className="text-[11px] font-mono-num text-[#D4FF00] font-bold">
+                    {discountCodes.filter((c) => c.active).length}{' '}
+                    {isAr ? 'كود نشط' : 'Active'}
+                  </span>
+                </div>
+
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  {isAr
+                    ? 'حدد نسبة الخصم المطلوبة (من 1% إلى 100%) وولّد كود خصم فوري يُطبّق تلقائياً عند تسجيل اللاعبين أو سداد الفواتير.'
+                    : 'Set any discount percentage (1%–100%) and generate a code automatically applied at player registration & checkout.'}
+                </p>
+
+                {/* Preset Percentages */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[10, 20, 25, 50, 75, 100].map((pct) => {
+                    const active = Number(discountPercentInput) === pct;
+                    return (
+                      <button
+                        key={pct}
+                        type="button"
+                        onClick={() => {
+                          setDiscountPercentInput(String(pct));
+                          setDiscountFormError(null);
+                        }}
+                        className={`min-h-[32px] px-2.5 rounded-lg text-xs font-black font-mono-num border transition-colors ${
+                          active
+                            ? 'bg-[#D4FF00] text-[#070811] border-[#D4FF00]'
+                            : 'bg-[#070811] text-slate-200 border-white/10 hover:border-[#D4FF00]/50'
+                        }`}
+                      >
+                        {pct}%
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-300 mb-1">
+                      {isAr ? 'نسبة الخصم (%) *' : 'Discount % *'}
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={100}
+                      dir="ltr"
+                      value={discountPercentInput}
+                      onChange={(e) => {
+                        setDiscountPercentInput(e.target.value);
+                        setDiscountFormError(null);
+                      }}
+                      placeholder="25"
+                      className="w-full min-h-[40px] bg-[#070811] border border-white/10 rounded-xl px-3 text-xs text-white font-mono-num text-left focus:outline-none focus:border-[#D4FF00]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-300 mb-1">
+                      {isAr ? 'الحد الأقصى للاستخدام (اختياري)' : 'Max Uses (Optional)'}
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      dir="ltr"
+                      value={discountMaxUses}
+                      onChange={(e) => {
+                        setDiscountMaxUses(e.target.value);
+                        setDiscountFormError(null);
+                      }}
+                      placeholder={isAr ? 'غير محدود' : 'Unlimited'}
+                      className="w-full min-h-[40px] bg-[#070811] border border-white/10 rounded-xl px-3 text-xs text-white font-mono-num text-left focus:outline-none focus:border-[#22D3EE]"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-300 mb-1">
+                      {isAr
+                        ? 'كود مخصص (اتركه فارغاً للتوليد التلقائي)'
+                        : 'Custom Code (Blank = Auto Generate)'}
+                    </label>
+                    <input
+                      type="text"
+                      dir="ltr"
+                      value={discountCustomCode}
+                      onChange={(e) => {
+                        setDiscountCustomCode(e.target.value.toUpperCase());
+                        setDiscountFormError(null);
+                      }}
+                      placeholder="ARENA-25-VIP"
+                      className="w-full min-h-[40px] bg-[#070811] border border-white/10 rounded-xl px-3 text-xs text-white font-mono-num text-left uppercase focus:outline-none focus:border-[#D4FF00]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-300 mb-1">
+                      {isAr ? 'البطولة المستهدفة (اختياري)' : 'Tournament Scope (Optional)'}
+                    </label>
+                    <select
+                      value={discountTournamentId}
+                      onChange={(e) => setDiscountTournamentId(e.target.value)}
+                      className="w-full min-h-[40px] bg-[#070811] border border-white/10 rounded-xl px-3 text-xs text-white focus:outline-none focus:border-[#22D3EE]"
+                    >
+                      <option value="">
+                        {isAr ? 'كل البطولات (عام)' : 'All Tournaments'}
+                      </option>
+                      {tournaments.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.title} ({formatTeamEntryFeeBreakdown(t.entryFee, t.modeTag, isAr)})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-300 mb-1">
+                    {isAr ? 'ملاحظة للإدارة / وصف الخصم (اختياري)' : 'Admin Note (Optional)'}
+                  </label>
+                  <input
+                    type="text"
+                    value={discountNote}
+                    onChange={(e) => setDiscountNote(e.target.value)}
+                    placeholder={
+                      isAr ? 'مثال: خصم خاص لأعضاء أرينا أو تصفية الأسبوع' : 'e.g., VIP weekend promo'
+                    }
+                    className="w-full min-h-[40px] bg-[#070811] border border-white/10 rounded-xl px-3 text-xs text-white focus:outline-none focus:border-[#22D3EE]"
+                  />
+                </div>
+
+                {discountFormError && (
+                  <p className="text-xs text-rose-400 font-medium">{discountFormError}</p>
+                )}
+
+                <button
+                  type="button"
+                  disabled={generatingDiscount || !onCreateDiscountCode}
+                  onClick={async () => {
+                    if (!onCreateDiscountCode) return;
+                    const pct = Math.round(Number(discountPercentInput));
+                    if (!Number.isFinite(pct) || pct < 1 || pct > 100) {
+                      setDiscountFormError(
+                        isAr
+                          ? 'أدخل نسبة خصم صحيحة بين 1% و 100%.'
+                          : 'Enter a valid discount percentage between 1% and 100%.'
+                      );
+                      return;
+                    }
+                    const parsedMaxUses = discountMaxUses.trim()
+                      ? Math.round(Number(discountMaxUses))
+                      : null;
+                    if (
+                      parsedMaxUses !== null &&
+                      (!Number.isFinite(parsedMaxUses) || parsedMaxUses < 1)
+                    ) {
+                      setDiscountFormError(
+                        isAr
+                          ? 'الحد الأقصى للاستخدام يجب أن يكون 1 على الأقل.'
+                          : 'Max uses must be at least 1.'
+                      );
+                      return;
+                    }
+                    setDiscountFormError(null);
+                    setGeneratingDiscount(true);
+                    try {
+                      const created = await onCreateDiscountCode({
+                        discountPercent: pct,
+                        customCode: discountCustomCode.trim() || undefined,
+                        maxUses: parsedMaxUses,
+                        tournamentId: discountTournamentId || null,
+                        note: discountNote.trim() || undefined,
+                      });
+                      if (created) {
+                        setDiscountCustomCode('');
+                        setDiscountNote('');
+                        setDiscountMaxUses('');
+                      }
+                    } finally {
+                      setGeneratingDiscount(false);
+                    }
+                  }}
+                  className="w-full min-h-[44px] px-4 rounded-xl bg-[#D4FF00] hover:bg-[#E2FF4D] disabled:opacity-50 text-[#070811] text-xs font-black inline-flex items-center justify-center gap-2 transition-colors"
+                >
+                  <Sparkles className="w-4 h-4" />
+                  <span>
+                    {generatingDiscount
+                      ? isAr
+                        ? 'جاري توليد كود الخصم...'
+                        : 'Generating code...'
+                      : isAr
+                      ? `توليد كود خصم ${Math.min(100, Math.max(1, Math.round(Number(discountPercentInput) || 0)))}% (Generate Code)`
+                      : `Generate ${Math.min(100, Math.max(1, Math.round(Number(discountPercentInput) || 0)))}% Code`}
+                  </span>
+                </button>
+
+                {/* Generated Discount Codes List */}
+                {discountCodes.length === 0 ? (
+                  <p className="text-xs text-slate-500 pt-1">
+                    {isAr
+                      ? 'لم يتم توليد أي أكواد خصم بعد. اختر النسبة واضغط «توليد كود خصم».'
+                      : 'No discount codes generated yet.'}
+                  </p>
+                ) : (
+                  <div className="space-y-2 max-h-72 overflow-y-auto pe-1 pt-1">
+                    {discountCodes.map((dc) => {
+                      const scopeTitle = dc.tournamentId
+                        ? tournaments.find((t) => t.id === dc.tournamentId)?.title ||
+                          dc.tournamentId
+                        : isAr
+                        ? 'كل البطولات'
+                        : 'All Tournaments';
+                      const exhausted =
+                        dc.maxUses !== null &&
+                        dc.maxUses !== undefined &&
+                        dc.usedCount >= dc.maxUses;
+                      return (
+                        <div
+                          key={dc.id}
+                          className={`bg-[#070811] border rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
+                            dc.active && !exhausted
+                              ? 'border-[#D4FF00]/30'
+                              : 'border-white/10 opacity-75'
+                          }`}
+                        >
+                          <div className="space-y-1 min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                dir="ltr"
+                                className="text-xs font-black font-mono-num text-[#D4FF00] select-all"
+                              >
+                                {dc.code}
+                              </span>
+                              <span className="text-[10px] font-black px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-mono-num">
+                                -{dc.discountPercent}%
+                              </span>
+                              <span
+                                className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
+                                  exhausted
+                                    ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                                    : dc.active
+                                    ? 'bg-[#22D3EE]/15 border-[#22D3EE]/40 text-[#22D3EE]'
+                                    : 'bg-slate-800 border-white/10 text-slate-400'
+                                }`}
+                              >
+                                {exhausted
+                                  ? isAr
+                                    ? 'استُنفد'
+                                    : 'Exhausted'
+                                  : dc.active
+                                  ? isAr
+                                    ? 'نشط'
+                                    : 'Active'
+                                  : isAr
+                                  ? 'موقوف'
+                                  : 'Paused'}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-2">
+                              <span>{scopeTitle}</span>
+                              <span>·</span>
+                              <span className="font-mono-num">
+                                {isAr ? 'الاستخدام: ' : 'Uses: '}
+                                {dc.usedCount}
+                                {dc.maxUses !== null && dc.maxUses !== undefined
+                                  ? ` / ${dc.maxUses}`
+                                  : isAr
+                                  ? ' (مفتوح)'
+                                  : ' (∞)'}
+                              </span>
+                              {dc.note && (
+                                <>
+                                  <span>·</span>
+                                  <span className="text-slate-300 truncate">{dc.note}</span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (navigator.clipboard) {
+                                  navigator.clipboard.writeText(dc.code).catch(() => {});
+                                }
+                                setCopiedDiscountId(dc.id);
+                                window.setTimeout(() => setCopiedDiscountId(null), 1800);
+                              }}
+                              className={`min-h-[32px] px-2.5 rounded-lg border text-[10px] font-bold inline-flex items-center gap-1 transition-colors ${
+                                copiedDiscountId === dc.id
+                                  ? 'bg-emerald-500/20 border-emerald-500/45 text-emerald-300'
+                                  : 'border-white/15 bg-[#0E1222] text-slate-200 hover:border-[#D4FF00]/50 hover:text-[#D4FF00]'
+                              }`}
+                            >
+                              {copiedDiscountId === dc.id ? (
+                                <Check className="w-3 h-3" />
+                              ) : (
+                                <Copy className="w-3 h-3" />
+                              )}
+                              <span>
+                                {copiedDiscountId === dc.id
+                                  ? isAr
+                                    ? 'تم النسخ'
+                                    : 'Copied'
+                                  : isAr
+                                  ? 'نسخ'
+                                  : 'Copy'}
+                              </span>
+                            </button>
+
+                            {onToggleDiscountCode && (
+                              <button
+                                type="button"
+                                disabled={togglingDiscountId === dc.id}
+                                onClick={async () => {
+                                  setTogglingDiscountId(dc.id);
+                                  try {
+                                    await onToggleDiscountCode(dc.id, !dc.active);
+                                  } finally {
+                                    setTogglingDiscountId(null);
+                                  }
+                                }}
+                                className="min-h-[32px] px-2.5 rounded-lg border border-white/15 bg-[#0E1222] hover:border-[#22D3EE]/50 text-[10px] font-bold text-slate-200 transition-colors"
+                              >
+                                {dc.active
+                                  ? isAr
+                                    ? 'إيقاف'
+                                    : 'Pause'
+                                  : isAr
+                                  ? 'تفعيل'
+                                  : 'Activate'}
+                              </button>
+                            )}
+
+                            {onDeleteDiscountCode && (
+                              <button
+                                type="button"
+                                disabled={deletingDiscountId === dc.id}
+                                onClick={async () => {
+                                  setDeletingDiscountId(dc.id);
+                                  try {
+                                    await onDeleteDiscountCode(dc.id);
+                                  } finally {
+                                    setDeletingDiscountId(null);
+                                  }
+                                }}
+                                aria-label={isAr ? `حذف كود ${dc.code}` : `Delete ${dc.code}`}
+                                className="min-h-[32px] px-2 rounded-lg text-rose-400 hover:bg-rose-500/15 transition-colors"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+
               <section className="bg-[#0E1222] border border-white/[0.08] rounded-2xl p-6 space-y-4">
                 <div className="flex items-center justify-between gap-2">
                   <h3 className="text-sm font-bold text-white flex items-center gap-2">
@@ -1712,14 +3469,8 @@ export function AdminDashboardView({
                     </div>
                     <p className="text-xs text-slate-400 mt-1">
                       {isAr
-                        ? `هنا تدير المجموعات (${managedActiveGroups.length} مجموعات × 4 فرق · 6 مواجهات/مجموعة)، ثم تبدأ الأدوار الإقصائية من ${translateRoundName(
-                            managedTournament.rounds[1]?.nameAr || 'دور الـ 16',
-                            lang
-                          )}، مع حساب المتصدر وفارق الأهداف بالـ AI.`
-                        : `Manage ${managedActiveGroups.length} groups (4 teams · 6 matches each), then knockout starting at ${translateRoundName(
-                            managedTournament.rounds[1]?.nameAr || 'دور الـ 16',
-                            lang
-                          )} with AI standings & GD.`}
+                        ? `هنا تدير المجموعات (${managedActiveGroups.length} مجموعات × 4 فرق)، ويمكنك تحديد مواعيد دور الـ 16 و دور الـ 8 و دور الـ 4 و المركز الثالث والرابع و النهائي مسبقاً قبل أن يصل إليها أي فريق — وتظهر الخانات «بانتظار المتأهل» حتى حسم المتأهلين.`
+                        : `Manage ${managedActiveGroups.length} groups (4 teams each), and pre-schedule Round of 16, Round of 8, Round of 4, 3rd & 4th Place, and the Final before any team reaches them (slots display "Awaiting Qualifier").`}
                     </p>
                   </div>
 
@@ -1765,12 +3516,70 @@ export function AdminDashboardView({
                           <Unlock className="w-4 h-4" />
                           <span>
                             {isAr
-                              ? 'فتح تسجيل النتائج والمواجهات'
-                              : 'Open Score Entry & Matchups'}
+                              ? 'فتح تسجيل النتائج والماتشات'
+                              : 'Open Score Entry & Matches'}
                           </span>
                         </>
                       )}
                     </button>
+
+                    {onAddDummyPlayers &&
+                      managedTournament.registeredCount < managedTournament.maxSlots && (
+                        <button
+                          type="button"
+                          disabled={addingDummies || clearingDummies}
+                          onClick={async () => {
+                            setAddingDummies(true);
+                            try {
+                              await onAddDummyPlayers(managedTournament.id, {
+                                fillRemaining: true,
+                              });
+                            } finally {
+                              setAddingDummies(false);
+                            }
+                          }}
+                          className="min-h-[44px] px-3.5 rounded-xl border border-[#22D3EE]/40 bg-[#22D3EE]/10 hover:bg-[#22D3EE]/20 text-[#22D3EE] text-xs font-bold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                        >
+                          <Bot className="w-4 h-4" />
+                          <span>
+                            {addingDummies
+                              ? isAr
+                                ? 'جاري الملء...'
+                                : 'Filling...'
+                              : isAr
+                              ? `ملء المتاح بوهميين (${managedTournament.maxSlots - managedTournament.registeredCount})`
+                              : `Fill w/ Dummies (${managedTournament.maxSlots - managedTournament.registeredCount})`}
+                          </span>
+                        </button>
+                      )}
+
+                    {onClearDummyPlayers &&
+                      allRound0Participants.some((p) => p.isDummy) && (
+                        <button
+                          type="button"
+                          disabled={clearingDummies || addingDummies}
+                          onClick={async () => {
+                            setClearingDummies(true);
+                            try {
+                              await onClearDummyPlayers(managedTournament.id);
+                            } finally {
+                              setClearingDummies(false);
+                            }
+                          }}
+                          className="min-h-[44px] px-3.5 rounded-xl border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 text-xs font-bold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>
+                            {clearingDummies
+                              ? isAr
+                                ? 'جاري الحذف...'
+                                : 'Clearing...'
+                              : isAr
+                              ? `مسح الوهميين (${allRound0Participants.filter((p) => p.isDummy).length})`
+                              : `Clear Dummies (${allRound0Participants.filter((p) => p.isDummy).length})`}
+                          </span>
+                        </button>
+                      )}
                   </div>
                 </div>
 
@@ -1841,6 +3650,47 @@ export function AdminDashboardView({
                         </button>
                       )
                     )}
+                    {onNotifyAllSchedules && (
+                      <button
+                        type="button"
+                        disabled={sendingAllSchedules}
+                        onClick={async () => {
+                          setSendingAllSchedules(true);
+                          try {
+                            const res = await onNotifyAllSchedules(managedTournament.id);
+                            if (
+                              !emailServiceConfigured &&
+                              res.emailTargets?.length &&
+                              onSendViaGmailOAuth
+                            ) {
+                              setPendingGmailConfirm({
+                                matchLabel: isAr
+                                  ? `${managedTournament.title} — جدول كل الفرق والزملاء`
+                                  : `${managedTournament.title} — Full Team Schedules`,
+                                scheduledAt: isAr
+                                  ? `${res.teamsCount || 0} فريق · ${res.recipientsCount || 0} لاعب`
+                                  : `${res.teamsCount || 0} team(s) · ${res.recipientsCount || 0} recipient(s)`,
+                                targets: res.emailTargets,
+                              });
+                            }
+                          } finally {
+                            setSendingAllSchedules(false);
+                          }
+                        }}
+                        className="min-h-[32px] px-3 rounded-lg bg-[#22D3EE]/15 border border-[#22D3EE]/40 hover:bg-[#22D3EE]/25 disabled:opacity-50 text-[11px] font-bold text-[#22D3EE] flex items-center gap-1.5 whitespace-nowrap"
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                        <span>
+                          {sendingAllSchedules
+                            ? isAr
+                              ? 'جاري إرسال الجداول...'
+                              : 'Sending Schedules...'
+                            : isAr
+                            ? 'إرسال جداول المواعيد لكل الفرق والزملاء'
+                            : 'Send Schedules to All Teams & Teammates'}
+                        </span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => setShowEmailPreview((prev) => !prev)}
@@ -1867,40 +3717,78 @@ export function AdminDashboardView({
                       managedTournament.rounds[0]?.matches.find(
                         (m) => m.participantA || m.participantB
                       ) || managedTournament.rounds[0]?.matches[0];
-                    const previewEmail = buildPlayerEmailTemplate({
-                      playerName:
-                        firstRoundMatch?.participantA?.name ||
-                        (isAr ? 'كريم محمد' : 'Kareem Mohamed'),
-                      tournamentTitle: managedTournament.title,
-                      gameName: previewGameName,
-                      groupName: translateGroupName(
-                        firstRoundMatch?.groupName || 'المجموعة أ',
-                        lang
-                      ),
-                      scheduledAt:
-                        firstRoundMatch?.scheduledAt && firstRoundMatch.scheduledAt !== 'لم يتحدد'
-                          ? firstRoundMatch.scheduledAt
-                          : isAr
-                          ? 'الجمعة 9:00 م'
-                          : 'Friday 9:00 PM',
-                      matchLabel: firstRoundMatch
-                        ? isAr
-                          ? `مواجهة #${firstRoundMatch.matchNumber} (${firstRoundMatch.leg || 'ذهاب'})`
-                          : `Match #${firstRoundMatch.matchNumber} (${translateLeg(
-                              firstRoundMatch.leg || 'ذهاب',
+                    const sampleTeamId = firstRoundMatch?.participantA?.id;
+                    const sampleTeamName =
+                      firstRoundMatch?.participantA?.teamName ||
+                      firstRoundMatch?.participantA?.name ||
+                      (isAr ? 'كريم محمد' : 'Kareem Mohamed');
+                    const sampleFixtures = (managedTournament.rounds || [])
+                      .flatMap((r) =>
+                        r.matches
+                          .filter(
+                            (m) =>
+                              !sampleTeamId ||
+                              m.participantA?.id === sampleTeamId ||
+                              m.participantB?.id === sampleTeamId
+                          )
+                          .map((m) => ({
+                            matchId: m.id,
+                            matchNumber: m.matchNumber,
+                            roundName: r.nameAr,
+                            groupName: m.groupName || 'المجموعة أ',
+                            leg: m.leg,
+                            teamAName: m.participantA?.name || sampleTeamName,
+                            teamBName:
+                              m.participantB?.name || (isAr ? 'أحمد طارق' : 'Ahmed Tarek'),
+                            opponentName:
+                              m.participantB?.name || (isAr ? 'أحمد طارق' : 'Ahmed Tarek'),
+                            scheduledAt:
+                              m.scheduledAt && m.scheduledAt !== 'لم يتحدد'
+                                ? m.scheduledAt
+                                : 'الجمعة 2026-08-28 · 08:00 مساءً',
+                            scheduledDate: m.scheduledDate || '2026-08-28',
+                            scheduledTime: m.scheduledTime || '08:00',
+                            scheduledPeriod: m.scheduledPeriod || ('مساءً' as const),
+                            scheduledDay: m.scheduledDay || 'الجمعة',
+                            status: m.status,
+                            isNextUpcoming: false,
+                          }))
+                      )
+                      .slice(0, 5);
+                    if (sampleFixtures.length > 0) {
+                      sampleFixtures[0] = { ...sampleFixtures[0], isNextUpcoming: true };
+                    }
+                    const previewEmail =
+                      sampleFixtures.length > 0
+                        ? buildTeamScheduleEmailTemplate({
+                            recipientName: sampleTeamName,
+                            teamDisplayName: sampleTeamName,
+                            tournamentTitle: managedTournament.title,
+                            gameName: previewGameName,
+                            venueName: managedTournament.venueName,
+                            prizePool: managedTournament.prizePool,
+                            fixtures: sampleFixtures,
+                            appUrl:
+                              typeof window !== 'undefined' ? window.location.origin : '',
+                            lang,
+                          })
+                        : buildPlayerEmailTemplate({
+                            playerName: sampleTeamName,
+                            tournamentTitle: managedTournament.title,
+                            gameName: previewGameName,
+                            groupName: translateGroupName(
+                              firstRoundMatch?.groupName || 'المجموعة أ',
                               lang
-                            )})`
-                        : isAr
-                        ? 'مواجهة #1 (ذهاب)'
-                        : 'Match #1 (1st Leg)',
-                      opponentName:
-                        firstRoundMatch?.participantB?.name ||
-                        (isAr ? 'أحمد طارق' : 'Ahmed Tarek'),
-                      venueName: managedTournament.venueName,
-                      prizePool: managedTournament.prizePool,
-                      appUrl: typeof window !== 'undefined' ? window.location.origin : '',
-                      lang,
-                    });
+                            ),
+                            scheduledAt: 'الجمعة 9:00 م',
+                            matchLabel: 'مباراة #1',
+                            opponentName: isAr ? 'أحمد طارق' : 'Ahmed Tarek',
+                            venueName: managedTournament.venueName,
+                            prizePool: managedTournament.prizePool,
+                            appUrl:
+                              typeof window !== 'undefined' ? window.location.origin : '',
+                            lang,
+                          });
 
                     return (
                       <div className="rounded-2xl border border-[#D4FF00]/30 bg-[#070811] p-4 space-y-3">
@@ -2032,14 +3920,14 @@ export function AdminDashboardView({
                       <Trophy className="w-4 h-4 text-emerald-400" />
                       <span>
                         {isAr
-                          ? '2. وضع المواجهات المباشرة بالـ AI حسب النتائج'
-                          : '2. AI Direct Knockout Placement from Scores'}
+                          ? '2. تجهيز ماتشات الأدوار الإقصائية حسب النتائج'
+                          : '2. Seed Knockout Matches from Group Scores'}
                       </span>
                     </h3>
                     <p className="text-xs text-slate-400 mt-1">
                       {isAr
-                        ? 'بناءً على النتائج التي تدخلها في المجموعات، يرتب الـ AI المتأهلين ويضعهم في الدور الإقصائي المباشر.'
-                        : 'Ranks group qualifiers from the scores you enter and places them into direct knockout rounds.'}
+                        ? 'يرتب المتأهلين تلقائياً من نتائج المجموعات ويجهز الأدوار الإقصائية حتى النهائي.'
+                        : 'Ranks group qualifiers from entered scores and seeds the knockout bracket through the Final.'}
                     </p>
                   </div>
 
@@ -2079,11 +3967,11 @@ export function AdminDashboardView({
                       <span>
                         {aiDirectLoading
                           ? isAr
-                            ? 'جاري وضع المواجهات...'
-                            : 'Placing Matchups...'
+                            ? 'جاري تجهيز الماتشات...'
+                            : 'Seeding Matches...'
                           : isAr
-                          ? 'وضع المواجهات المباشرة بالـ AI'
-                          : 'AI Place Direct Matchups'}
+                          ? 'تأهيل وتجهيز الأدوار الإقصائية'
+                          : 'Seed Knockout Matches'}
                       </span>
                     </button>
                   </div>
@@ -2097,8 +3985,8 @@ export function AdminDashboardView({
                     />
                     <span>
                       {isAr
-                        ? 'تحديث المواجهات المباشرة بالـ AI تلقائياً عند حفظ أي نتيجة في المجموعات'
-                        : 'Auto-update AI direct matchups whenever a group score is saved'}
+                        ? 'تأهيل الأول والثاني تلقائياً عند انتهاء ماتشات كل مجموعة'
+                        : 'Auto-qualify Top 2 whenever a group finishes its matches'}
                     </span>
                   </label>
 
@@ -2132,9 +4020,7 @@ export function AdminDashboardView({
                             ? isAr
                               ? `المجموعات (${managedActiveGroups.length}): ${roundLabel}`
                               : `${managedActiveGroups.length} Groups: ${roundLabel}`
-                            : isAr
-                            ? `مواجهة مباشرة: ${roundLabel}`
-                            : `Knockout: ${roundLabel}`}{' '}
+                            : roundLabel}{' '}
                           ({r.matches.length})
                         </button>
                       );
@@ -2142,11 +4028,72 @@ export function AdminDashboardView({
                   </div>
 
                   {activeRoundIndex === 0 && (
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {onGenerateGroupMatches && (
+                        <button
+                          type="button"
+                          disabled={generatingGroupMatchesMode !== null}
+                          onClick={async () => {
+                            setGeneratingGroupMatchesMode('home_away');
+                            try {
+                              await onGenerateGroupMatches(managedTournament.id, 'home_away');
+                            } finally {
+                              setGeneratingGroupMatchesMode(null);
+                            }
+                          }}
+                          className="min-h-[40px] px-3.5 rounded-xl bg-[#22D3EE]/15 border border-[#22D3EE]/40 hover:bg-[#22D3EE]/25 text-[#22D3EE] text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span className="tabular-nums">
+                            {generatingGroupMatchesMode === 'home_away'
+                              ? isAr
+                                ? 'جاري الإنشاء...'
+                                : 'Generating...'
+                              : isAr
+                              ? `توليد ماتشات المجموعات (${managedActiveGroups.length * 12} ماتش · ذهاب وعودة)`
+                              : `Group Stage (${managedActiveGroups.length * 12} Matches · Home & Away)`}
+                          </span>
+                        </button>
+                      )}
+
+                      {onSimulateDummyGroupResults &&
+                        allRound0Participants.some((p) => Boolean(p.isDummy)) && (
+                          <button
+                            type="button"
+                            disabled={simulatingDummyResults || addingDummies || clearingDummies}
+                            onClick={async () => {
+                              setSimulatingDummyResults(true);
+                              try {
+                                await onSimulateDummyGroupResults(managedTournament.id, {
+                                  groupName: adminGroupFilter === 'all' ? 'all' : adminGroupFilter,
+                                });
+                              } finally {
+                                setSimulatingDummyResults(false);
+                              }
+                            }}
+                            className="min-h-[40px] px-3.5 rounded-xl bg-[#D4FF00]/15 border border-[#D4FF00]/45 hover:bg-[#D4FF00]/25 disabled:opacity-45 text-[#D4FF00] text-xs font-extrabold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                          >
+                            <Bot className="w-3.5 h-3.5" />
+                            <span>
+                              {simulatingDummyResults
+                                ? isAr
+                                  ? 'جاري تعبئة النتائج...'
+                                  : 'Simulating...'
+                                : adminGroupFilter !== 'all'
+                                ? isAr
+                                  ? `نتائج وهمية (${translateGroupName(adminGroupFilter, lang)})`
+                                  : `Dummy Results (${translateGroupName(adminGroupFilter, lang)})`
+                                : isAr
+                                ? 'نتائج وهمية لماتشات المجموعات'
+                                : 'Dummy Group Results'}
+                            </span>
+                          </button>
+                        )}
+
                       <button
                         type="button"
                         onClick={() => onUpdateMatchup(managedTournament.id, { shuffle: true })}
-                        className="min-h-[40px] px-3.5 rounded-xl border border-[#D4FF00]/40 text-[#22D3EE] hover:bg-[#D4FF00]/10 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+                        className="min-h-[40px] px-3.5 rounded-xl border border-[#D4FF00]/40 text-[#22D3EE] hover:bg-[#D4FF00]/10 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
                       >
                         <Shuffle className="w-3.5 h-3.5" />
                         <span>{isAr ? 'توزيع عشوائي' : 'Shuffle Draw'}</span>
@@ -2154,7 +4101,7 @@ export function AdminDashboardView({
 
                       <select
                         aria-label={
-                          isAr ? 'تصفية المواجهات حسب المجموعة' : 'Filter matches by group'
+                          isAr ? 'تصفية الماتشات حسب المجموعة' : 'Filter matches by group'
                         }
                         value={adminGroupFilter}
                         onChange={(e) => setAdminGroupFilter(e.target.value)}
@@ -2174,6 +4121,474 @@ export function AdminDashboardView({
                     </div>
                   )}
                 </div>
+
+                {/* All-Rounds Schedule & Qualifiers Pipeline (Groups -> R16 -> QF -> SF -> 3rd/4th -> Final) */}
+                {managedTournament.rounds.length > 0 && (() => {
+                  const completedGroupQualifiers = round0
+                    ? managedActiveGroups
+                        .map((gn) => {
+                          const gMatches = round0.matches.filter(
+                            (m) => m.groupName === gn && m.participantA && m.participantB
+                          );
+                          const isDone =
+                            gMatches.length > 0 && gMatches.every((m) => m.status === 'completed');
+                          const rows = standingsByGroup[gn] || [];
+                          return {
+                            groupName: gn,
+                            isDone,
+                            first: rows[0] || null,
+                            second: rows[1] || null,
+                          };
+                        })
+                        .filter((item) => item.isDone && item.first && item.second)
+                    : [];
+
+                  const allGroupsFinished =
+                    managedActiveGroups.length > 0 &&
+                    completedGroupQualifiers.length === managedActiveGroups.length;
+                  const isFull32Registered =
+                    managedTournament.registeredCount >= managedTournament.maxSlots;
+                  const totalTournamentMatches = managedTournament.rounds.reduce(
+                    (sum, r) => sum + r.matches.length,
+                    0
+                  );
+                  const totalScheduledMatches = managedTournament.rounds.reduce(
+                    (sum, r) =>
+                      sum +
+                      r.matches.filter((m) => m.scheduledAt && m.scheduledAt !== 'لم يتحدد').length,
+                    0
+                  );
+                  const knockoutRounds = managedTournament.rounds.filter((r) => r.roundIndex >= 1);
+
+                  return (
+                    <div className="rounded-2xl border border-[#22D3EE]/30 bg-[#070811] p-4 space-y-4">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div>
+                          <div className="text-sm font-extrabold text-white flex items-center gap-2">
+                            <Calendar className="w-4 h-4 text-[#D4FF00] shrink-0" />
+                            <span>
+                              {allGroupsFinished
+                                ? isAr
+                                  ? 'اكتملت مباريات المجموعات — المتأهلون جاهزون للأدوار الإقصائية حتى النهائي'
+                                  : 'Group Stage Complete — Top 2 Qualifiers Ready Through the Final'
+                                : isFull32Registered
+                                ? isAr
+                                  ? 'اكتمل تسجيل الـ 32 — حدد مواعيد كل الماتشات من المجموعات حتى النهائي (بانتظار المتأهل)'
+                                  : 'All 32 Registered — Schedule Every Match from Groups Through the Final'
+                                : isAr
+                                ? 'خريطة المواعيد والأدوار من دور المجموعات حتى النهائي'
+                                : 'All-Rounds Schedule & Progression Map (Groups to Final)'}
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-400 mt-0.5 tabular-nums">
+                            {isAr
+                              ? `المسجلون: ${managedTournament.registeredCount}/${managedTournament.maxSlots} · المواعيد المحددة: ${totalScheduledMatches}/${totalTournamentMatches} مباراة · المجموعات المكتملة: ${completedGroupQualifiers.length}/${managedActiveGroups.length}`
+                              : `Registered: ${managedTournament.registeredCount}/${managedTournament.maxSlots} · Scheduled: ${totalScheduledMatches}/${totalTournamentMatches} matches · Completed groups: ${completedGroupQualifiers.length}/${managedActiveGroups.length}`}
+                          </p>
+                        </div>
+
+                        {activeRoundIndex === 0 && knockoutRounds.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setActiveRoundIndex(1)}
+                            className="min-h-[38px] px-3.5 rounded-xl bg-[#D4FF00] hover:bg-[#E2FF4D] text-[#070811] text-xs font-extrabold whitespace-nowrap shrink-0"
+                          >
+                            {completedGroupQualifiers.length > 0
+                              ? isAr
+                                ? `إدارة ${translateRoundName(knockoutRounds[0].nameAr, lang)} ←`
+                                : `Manage ${translateRoundName(knockoutRounds[0].nameAr, lang)} →`
+                              : isAr
+                              ? `تحديد مواعيد ${translateRoundName(knockoutRounds[0].nameAr, lang)} ←`
+                              : `Schedule ${translateRoundName(knockoutRounds[0].nameAr, lang)} →`}
+                          </button>
+                        )}
+                      </div>
+
+                      {/* Qualified Top 2 per Group (shown once any group finishes) */}
+                      {completedGroupQualifiers.length > 0 && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                          {completedGroupQualifiers.map((item) => (
+                            <div
+                              key={item.groupName}
+                              className="rounded-xl border border-white/10 bg-[#0E1222] p-2.5 space-y-1.5"
+                            >
+                              <div className="text-[11px] font-extrabold text-[#D4FF00]">
+                                {translateGroupName(item.groupName, lang)}
+                              </div>
+                              <div className="flex items-center justify-between gap-2 text-xs">
+                                <span className="text-emerald-300 font-bold truncate">
+                                  1. {item.first!.participant.teamName || item.first!.participant.name}
+                                </span>
+                                <span className="font-mono-num text-[11px] text-slate-400 shrink-0">
+                                  {item.first!.points} {isAr ? 'ن' : 'pts'}
+                                </span>
+                              </div>
+                              <div className="flex items-center justify-between gap-2 text-xs">
+                                <span className="text-[#22D3EE] font-bold truncate">
+                                  2. {item.second!.participant.teamName || item.second!.participant.name}
+                                </span>
+                                <span className="font-mono-num text-[11px] text-slate-400 shrink-0">
+                                  {item.second!.points} {isAr ? 'ن' : 'pts'}
+                                </span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* Interactive All-Rounds Cards (Groups + R16 -> QF -> SF -> 3rd/4th -> Final) */}
+                      <div className="pt-2 border-t border-white/[0.08] space-y-2">
+                        <div className="text-xs font-semibold text-slate-300">
+                          {isAr
+                            ? 'اضغط على أي دور لتحديد مواعيد مبارياته مسبقاً أو إدخال نتائجه (الأدوار الفارغة تعرض «بانتظار المتأهل»):'
+                            : 'Click any round to pre-schedule its matches or enter results (empty slots display "Awaiting Qualifier"):'}
+                        </div>
+                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+                          {managedTournament.rounds.map((kr, roundIdxInTournament) => {
+                            const isSelected = activeRoundIndex === roundIdxInTournament;
+                            const totalMatches = kr.matches.length;
+                            const scheduledCount = kr.matches.filter(
+                              (m) => m.scheduledAt && m.scheduledAt !== 'لم يتحدد'
+                            ).length;
+                            const readyMatches = kr.matches.filter(
+                              (m) => m.participantA && m.participantB
+                            ).length;
+                            const doneMatches = kr.matches.filter(
+                              (m) => m.status === 'completed'
+                            ).length;
+                            const isGroupRound = roundIdxInTournament === 0;
+                            const isSingleLegStage =
+                              !isGroupRound &&
+                              (kr.matches.length === 1 ||
+                                kr.matches.every(
+                                  (m) => m.isThirdPlace || m.leg === 'مباراة واحدة'
+                                ));
+
+                            return (
+                              <button
+                                key={kr.roundIndex}
+                                type="button"
+                                onClick={() => setActiveRoundIndex(roundIdxInTournament)}
+                                className={`rounded-xl border p-2.5 text-start transition-colors space-y-1 ${
+                                  isSelected
+                                    ? 'bg-[#D4FF00]/15 border-[#D4FF00] text-white'
+                                    : doneMatches === totalMatches && totalMatches > 0
+                                    ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-200 hover:border-emerald-400'
+                                    : scheduledCount > 0 || readyMatches > 0
+                                    ? 'bg-[#0E1222] border-[#22D3EE]/40 text-white hover:border-[#22D3EE]'
+                                    : 'bg-[#0E1222] border-white/10 text-slate-300 hover:border-white/25 hover:text-white'
+                                }`}
+                              >
+                                <div className="text-xs font-extrabold truncate">
+                                  {translateRoundName(kr.nameAr, lang)}
+                                </div>
+                                <div className="text-[10px] text-slate-400 truncate">
+                                  {isGroupRound
+                                    ? isAr
+                                      ? 'ذهاب وإياب (8 مجموعات)'
+                                      : 'Home & Away (Groups)'
+                                    : isSingleLegStage
+                                    ? isAr
+                                      ? 'مباراة واحدة'
+                                      : 'Single Match'
+                                    : isAr
+                                    ? 'ذهاب وإياب'
+                                    : 'Home & Away'}
+                                </div>
+                                <div className="text-[11px] font-mono-num text-[#D4FF00]">
+                                  {isAr
+                                    ? `مجدول ${scheduledCount}/${totalMatches}`
+                                    : `Sched ${scheduledCount}/${totalMatches}`}
+                                </div>
+                                <div className="text-[10px] font-mono-num text-[#22D3EE] truncate">
+                                  {readyMatches === 0
+                                    ? isAr
+                                      ? 'بانتظار المتأهل'
+                                      : 'Awaiting Qualifier'
+                                    : `${doneMatches}/${totalMatches} ${isAr ? 'مكتمل' : 'done'}`}
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {/* Direct Pre-Schedule Table for ALL Knockout Rounds (R16, QF, SF, 3rd Place, Final) */}
+                        {onUpdateRoundSchedule && knockoutRounds.length > 0 && (
+                          <div className="pt-3 border-t border-white/[0.08] space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div>
+                                <div className="text-xs font-extrabold text-[#D4FF00]">
+                                  {isAr
+                                    ? 'تحديد مواعيد دور الـ 16 و دور الـ 8 و دور الـ 4 و المركز الثالث والرابع و النهائي قبل وصول المتأهلين'
+                                    : 'Pre-Schedule Round of 16, Round of 8, Round of 4, 3rd Place & Final Before Qualifiers Arrive'}
+                                </div>
+                                <p className="text-[11px] text-slate-400 mt-0.5">
+                                  {isAr
+                                    ? 'حدد تاريخ وساعة كل دور من هنا مباشرة أثناء بقاء الخانات «بانتظار المتأهل» — أو افتح مباريات الدور لتخصيص كل مباراة.'
+                                    : 'Set date & time directly for each round below while slots still say "Awaiting Qualifier", or open the round to customize individual matches.'}
+                                </p>
+                              </div>
+                            </div>
+
+                            <div className="space-y-2">
+                              {knockoutRounds.map((kr) => {
+                                const roundIdxInTournament = managedTournament.rounds.findIndex(
+                                  (r) => r.roundIndex === kr.roundIndex
+                                );
+                                const isSingleLegStage =
+                                  kr.matches.length === 1 ||
+                                  kr.matches.every(
+                                    (m) => m.isThirdPlace || m.leg === 'مباراة واحدة'
+                                  );
+                                const totalMatches = kr.matches.length;
+                                const scheduledMatches = kr.matches.filter(
+                                  (m) => m.scheduledAt && m.scheduledAt !== 'لم يتحدد'
+                                );
+                                const readyMatches = kr.matches.filter(
+                                  (m) => m.participantA && m.participantB
+                                ).length;
+                                const firstScheduledMatch = scheduledMatches[0];
+                                const existingT24 = firstScheduledMatch
+                                  ? to24HourFromPeriod(
+                                      firstScheduledMatch.scheduledTime,
+                                      firstScheduledMatch.scheduledPeriod
+                                    )
+                                  : null;
+                                const fallbackTime24 = existingT24
+                                  ? `${String(existingT24.hour24).padStart(2, '0')}:${String(
+                                      existingT24.minute
+                                    ).padStart(2, '0')}`
+                                  : '20:00';
+                                const rowDraft = knockoutRowDrafts[kr.roundIndex] || {
+                                  date: firstScheduledMatch?.scheduledDate || getTodayIsoLocal(),
+                                  time24: fallbackTime24,
+                                  leg: 'all' as const,
+                                };
+
+                                return (
+                                  <div
+                                    key={kr.roundIndex}
+                                    className="rounded-xl border border-white/10 bg-[#0E1222] p-3 flex flex-col xl:flex-row xl:items-center justify-between gap-3"
+                                  >
+                                    <div className="min-w-0 space-y-1">
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <span className="text-xs sm:text-sm font-extrabold text-white">
+                                          {translateRoundName(kr.nameAr, lang)}
+                                        </span>
+                                        <span className="text-[11px] text-[#22D3EE] font-semibold">
+                                          {isSingleLegStage
+                                            ? isAr
+                                              ? `مباراة واحدة (${totalMatches})`
+                                              : `Single Match (${totalMatches})`
+                                            : isAr
+                                            ? `ذهاب وإياب (${totalMatches} مباراة)`
+                                            : `Home & Away (${totalMatches} matches)`}
+                                        </span>
+                                        {readyMatches === 0 && (
+                                          <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-white/[0.06] border border-white/10 text-slate-300">
+                                            {isAr ? 'بانتظار المتأهل' : 'Awaiting Qualifier'}
+                                          </span>
+                                        )}
+                                      </div>
+
+                                      <div className="text-[11px] font-mono-num text-slate-400 flex flex-wrap items-center gap-2">
+                                        <span
+                                          className={
+                                            scheduledMatches.length === totalMatches
+                                              ? 'text-emerald-300 font-bold'
+                                              : scheduledMatches.length > 0
+                                              ? 'text-[#D4FF00] font-bold'
+                                              : 'text-slate-400'
+                                          }
+                                        >
+                                          {isAr
+                                            ? `مجدول: ${scheduledMatches.length}/${totalMatches}`
+                                            : `Scheduled: ${scheduledMatches.length}/${totalMatches}`}
+                                        </span>
+                                        {firstScheduledMatch?.scheduledAt &&
+                                          firstScheduledMatch.scheduledAt !== 'لم يتحدد' && (
+                                            <>
+                                              <span aria-hidden="true">·</span>
+                                              <span className="text-emerald-300 truncate">
+                                                {translateSchedule(
+                                                  firstScheduledMatch.scheduledAt,
+                                                  lang
+                                                )}
+                                              </span>
+                                            </>
+                                          )}
+                                      </div>
+                                    </div>
+
+                                    <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 shrink-0">
+                                      <input
+                                        type="date"
+                                        dir="ltr"
+                                        aria-label={
+                                          isAr
+                                            ? `تاريخ ${kr.nameAr}`
+                                            : `Date for ${translateRoundName(kr.nameAr, lang)}`
+                                        }
+                                        value={rowDraft.date}
+                                        onChange={(e) =>
+                                          setKnockoutRowDrafts((prev) => ({
+                                            ...prev,
+                                            [kr.roundIndex]: {
+                                              ...rowDraft,
+                                              date: e.target.value,
+                                            },
+                                          }))
+                                        }
+                                        className="min-h-[36px] bg-[#070811] border border-white/15 rounded-lg px-2 text-xs text-white font-mono-num [color-scheme:dark]"
+                                      />
+                                      <input
+                                        type="time"
+                                        dir="ltr"
+                                        aria-label={
+                                          isAr
+                                            ? `ساعة ${kr.nameAr}`
+                                            : `Time for ${translateRoundName(kr.nameAr, lang)}`
+                                        }
+                                        value={rowDraft.time24}
+                                        onChange={(e) =>
+                                          setKnockoutRowDrafts((prev) => ({
+                                            ...prev,
+                                            [kr.roundIndex]: {
+                                              ...rowDraft,
+                                              time24: e.target.value,
+                                            },
+                                          }))
+                                        }
+                                        className="min-h-[36px] bg-[#070811] border border-white/15 rounded-lg px-2 text-xs text-white font-mono-num [color-scheme:dark]"
+                                      />
+                                      {!isSingleLegStage && (
+                                        <select
+                                          aria-label={
+                                            isAr
+                                              ? `اختيار الذهاب أو الإياب لدور ${kr.nameAr}`
+                                              : `Leg filter for ${translateRoundName(kr.nameAr, lang)}`
+                                          }
+                                          value={rowDraft.leg}
+                                          onChange={(e) =>
+                                            setKnockoutRowDrafts((prev) => ({
+                                              ...prev,
+                                              [kr.roundIndex]: {
+                                                ...rowDraft,
+                                                leg: e.target.value as 'all' | 'ذهاب' | 'عودة',
+                                              },
+                                            }))
+                                          }
+                                          className="min-h-[36px] bg-[#070811] border border-white/15 rounded-lg px-2 text-xs text-white"
+                                        >
+                                          <option value="all">
+                                            {isAr ? 'ذهاب + إياب' : 'Both Legs'}
+                                          </option>
+                                          <option value="ذهاب">
+                                            {isAr ? 'الذهاب فقط' : '1st Leg'}
+                                          </option>
+                                          <option value="عودة">
+                                            {isAr ? 'الإياب فقط' : '2nd Leg'}
+                                          </option>
+                                        </select>
+                                      )}
+                                      <button
+                                        type="button"
+                                        disabled={
+                                          savingKnockoutRoundIdx === kr.roundIndex || !rowDraft.date
+                                        }
+                                        onClick={async () => {
+                                          const tParts = (rowDraft.time24 || '20:00')
+                                            .split(':')
+                                            .map(Number);
+                                          const hh = Number.isFinite(tParts[0]) ? tParts[0] : 20;
+                                          const mm = Number.isFinite(tParts[1]) ? tParts[1] : 0;
+                                          const { time12, period } = from24HourToPeriod(hh, mm);
+                                          const dayName = getDayNameFromDate(rowDraft.date, 'ar');
+                                          const time24Norm = `${String(hh).padStart(
+                                            2,
+                                            '0'
+                                          )}:${String(mm).padStart(2, '0')}`;
+                                          const parsedEpoch = new Date(
+                                            `${rowDraft.date}T${time24Norm}:00`
+                                          ).getTime();
+                                          const finalSchedule = formatMatchScheduleDisplay({
+                                            date: rowDraft.date,
+                                            time: time12,
+                                            period,
+                                            dayName,
+                                          });
+                                          setSavingKnockoutRoundIdx(kr.roundIndex);
+                                          try {
+                                            const res = await onUpdateRoundSchedule(
+                                              managedTournament.id,
+                                              kr.roundIndex,
+                                              {
+                                                scheduledAt: finalSchedule,
+                                                scheduledDate: rowDraft.date,
+                                                scheduledTime: time12,
+                                                scheduledPeriod: period,
+                                                scheduledDay: dayName,
+                                                ...(Number.isFinite(parsedEpoch)
+                                                  ? { scheduledAtMs: parsedEpoch }
+                                                  : {}),
+                                                leg: isSingleLegStage ? 'all' : rowDraft.leg,
+                                                onlyUnscheduled: false,
+                                              }
+                                            );
+                                            if (
+                                              !emailServiceConfigured &&
+                                              res?.emailTargets?.length &&
+                                              onSendViaGmailOAuth
+                                            ) {
+                                              setPendingGmailConfirm({
+                                                matchLabel: `${managedTournament.title} — ${translateRoundName(kr.nameAr, lang)}`,
+                                                scheduledAt: finalSchedule,
+                                                targets: res.emailTargets,
+                                              });
+                                            }
+                                          } finally {
+                                            setSavingKnockoutRoundIdx(null);
+                                          }
+                                        }}
+                                        className="min-h-[36px] px-3 rounded-lg bg-[#D4FF00] hover:bg-[#E2FF4D] disabled:opacity-45 text-[#070811] text-xs font-extrabold whitespace-nowrap"
+                                      >
+                                        {savingKnockoutRoundIdx === kr.roundIndex
+                                          ? isAr
+                                            ? 'حفظ...'
+                                            : 'Saving...'
+                                          : isAr
+                                          ? 'تحديد الموعد'
+                                          : 'Save'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setActiveRoundIndex(roundIdxInTournament)}
+                                        className="min-h-[36px] px-2.5 rounded-lg border border-white/15 bg-[#070811] hover:border-[#22D3EE] text-[11px] font-bold text-slate-200 whitespace-nowrap"
+                                      >
+                                        {isAr ? 'عرض الماتشات' : 'Matches'}
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+
+                        {managedTournament.winnerName && (
+                          <div className="rounded-xl border border-amber-400/45 bg-amber-400/10 px-3.5 py-2 text-xs font-extrabold text-amber-300 flex items-center gap-2">
+                            <Award className="w-4 h-4 shrink-0" />
+                            <span>
+                              {isAr
+                                ? `البطل الرسمي المتوج: ${managedTournament.winnerName}`
+                                : `Official Champion: ${managedTournament.winnerName}`}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Group Interactive Drag & Drop + Standings Board (4 teams per group) */}
                 {activeRoundIndex === 0 && round0 && (
@@ -2364,820 +4779,1939 @@ export function AdminDashboardView({
                 )}
 
                 {/* Matches List: Score Entry, Schedule Editing, Drag & Drop */}
-                {activeRound && (
-                  <div className="space-y-3 pt-3 border-t border-white/[0.08]">
-                    <div className="text-xs font-semibold text-slate-200">
-                      {isAr
-                        ? `مباريات «${activeRound.nameAr}» — إدخال النتائج والمواعيد:`
-                        : `Matches — "${translateRoundName(
-                            activeRound.nameAr,
-                            lang
-                          )}" (Scores & Schedules):`}
-                    </div>
+                {activeRound && (() => {
+                  const renderAdminMatchCard = (m: BracketMatch) => {
+                    const idx = activeRound.matches.findIndex((item) => item.id === m.id);
+                    const isMatchDropTarget =
+                      activeRoundIndex === 0 &&
+                      dragPayload?.kind === 'match' &&
+                      dragPayload.matchId !== m.id &&
+                      dragOverMatchId === m.id;
+                    const slotAKey = `${m.id}:A`;
+                    const slotBKey = `${m.id}:B`;
+                    const rawSchedule = m.scheduledAt || 'لم يتحدد';
+                    const isUnscheduled = rawSchedule === 'لم يتحدد';
+                    const displaySchedule = translateSchedule(rawSchedule, lang);
+                    const draftSchedule = scheduleDrafts[m.id] ?? '';
+                    const dtDraft = scheduleDateTimeDrafts[m.id] || { date: '', time24: '' };
+                    const hasDateTimeSelection = Boolean(dtDraft.date && dtDraft.time24);
+                    const computedDtPreview = (() => {
+                      if (!dtDraft.date) return '';
+                      const tParts = (dtDraft.time24 || '20:00').split(':').map(Number);
+                      const hh = Number.isFinite(tParts[0]) ? tParts[0] : 20;
+                      const mm = Number.isFinite(tParts[1]) ? tParts[1] : 0;
+                      const { time12, period } = from24HourToPeriod(hh, mm);
+                      const dayName = getDayNameFromDate(dtDraft.date, 'ar');
+                      return formatMatchScheduleDisplay({
+                        date: dtDraft.date,
+                        time: time12,
+                        period,
+                        dayName,
+                      });
+                    })();
+                    const scoreDraft = scoreDrafts[m.id] || {
+                      scoreA: '',
+                      scoreB: '',
+                      penaltyA: '',
+                      penaltyB: '',
+                      winnerId: '',
+                    };
 
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 md:max-h-[680px] md:overflow-y-auto md:pe-1 bracket-scroll">
-                      {activeRound.matches
-                        .filter(
-                          (m) =>
+                    return (
+                      <div
+                        key={m.id}
+                        draggable={activeRoundIndex === 0}
+                        onDragStart={(e: DragEvent<HTMLDivElement>) => {
+                          if (activeRoundIndex !== 0 || dragPayload?.kind === 'slot') return;
+                          e.dataTransfer.effectAllowed = 'move';
+                          e.dataTransfer.setData('text/plain', m.id);
+                          setDragPayload({ kind: 'match', matchId: m.id });
+                        }}
+                        onDragOver={(e: DragEvent<HTMLDivElement>) => {
+                          if (
                             activeRoundIndex !== 0 ||
-                            adminGroupFilter === 'all' ||
-                            m.groupName === adminGroupFilter
-                        )
-                        .map((m) => {
-                          const idx = activeRound.matches.findIndex((item) => item.id === m.id);
-                          const isMatchDropTarget =
-                            activeRoundIndex === 0 &&
-                            dragPayload?.kind === 'match' &&
-                            dragPayload.matchId !== m.id &&
-                            dragOverMatchId === m.id;
-                          const slotAKey = `${m.id}:A`;
-                          const slotBKey = `${m.id}:B`;
-                          const rawSchedule = m.scheduledAt || 'لم يتحدد';
-                          const isUnscheduled = rawSchedule === 'لم يتحدد';
-                          const displaySchedule = translateSchedule(rawSchedule, lang);
-                          const draftSchedule = scheduleDrafts[m.id] ?? '';
-                          const scoreDraft = scoreDrafts[m.id] || {
-                            scoreA: '',
-                            scoreB: '',
-                            winnerId: '',
-                          };
+                            dragPayload?.kind !== 'match' ||
+                            dragPayload.matchId === m.id
+                          )
+                            return;
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect = 'move';
+                          if (dragOverMatchId !== m.id) setDragOverMatchId(m.id);
+                        }}
+                        onDragLeave={() => {
+                          if (dragOverMatchId === m.id) setDragOverMatchId(null);
+                        }}
+                        onDrop={(e: DragEvent<HTMLDivElement>) => {
+                          if (
+                            activeRoundIndex !== 0 ||
+                            dragPayload?.kind !== 'match' ||
+                            dragPayload.matchId === m.id
+                          )
+                            return;
+                          e.preventDefault();
+                          const fromMatchId = dragPayload.matchId;
+                          clearDragState();
+                          onUpdateMatchup(managedTournament.id, {
+                            reorderMatches: { fromMatchId, toMatchId: m.id },
+                          });
+                        }}
+                        onDragEnd={clearDragState}
+                        className={`bg-[#070811] rounded-xl p-3.5 space-y-3 border transition-colors ${
+                          isMatchDropTarget
+                            ? 'border-[#D4FF00] bg-[#D4FF00]/10'
+                            : m.status === 'completed'
+                            ? 'border-emerald-500/35'
+                            : m.status === 'live'
+                            ? 'border-[#22D3EE]/40'
+                            : 'border-white/[0.08]'
+                        }`}
+                      >
+                        {/* Match Header */}
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            {activeRoundIndex === 0 && (
+                              <GripVertical className="w-4 h-4 text-slate-500 cursor-grab" />
+                            )}
+                            <span className="font-mono-num text-white font-semibold">
+                              {isAr ? `مباراة #${m.matchNumber}` : `Match #${m.matchNumber}`}
+                            </span>
+                            {m.leg && m.leg !== 'مباراة واحدة' && (
+                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-[#22D3EE]">
+                                {translateLeg(m.leg, lang)}
+                              </span>
+                            )}
+                            {m.status === 'completed' ? (
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300">
+                                {isAr ? 'منتهية ✓' : 'Completed'}
+                              </span>
+                            ) : m.status === 'live' ? (
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 inline-flex items-center gap-1">
+                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                                <span>{isAr ? 'جارية' : 'Live'}</span>
+                              </span>
+                            ) : (
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-800 text-slate-300">
+                                {isAr ? 'قائمة (بانتظار الموعد)' : 'Upcoming'}
+                              </span>
+                            )}
+                          </div>
 
-                          return (
+                          <div className="flex items-center gap-1.5">
+                            {activeRoundIndex === 0 && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={idx === 0}
+                                  aria-label={
+                                    isAr
+                                      ? `تحريك مباراة ${m.matchNumber} لأعلى`
+                                      : `Move match ${m.matchNumber} up`
+                                  }
+                                  onClick={() => {
+                                    const prevMatch = activeRound.matches[idx - 1];
+                                    if (prevMatch) {
+                                      onUpdateMatchup(managedTournament.id, {
+                                        reorderMatches: {
+                                          fromMatchId: m.id,
+                                          toMatchId: prevMatch.id,
+                                        },
+                                      });
+                                    }
+                                  }}
+                                  className="min-h-[32px] min-w-[32px] rounded-lg bg-[#0E1222] border border-white/10 flex items-center justify-center text-slate-300 hover:text-white disabled:opacity-35"
+                                >
+                                  <ArrowUp className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={idx === activeRound.matches.length - 1}
+                                  aria-label={
+                                    isAr
+                                      ? `تحريك مباراة ${m.matchNumber} لأسفل`
+                                      : `Move match ${m.matchNumber} down`
+                                  }
+                                  onClick={() => {
+                                    const nextMatch = activeRound.matches[idx + 1];
+                                    if (nextMatch) {
+                                      onUpdateMatchup(managedTournament.id, {
+                                        reorderMatches: {
+                                          fromMatchId: m.id,
+                                          toMatchId: nextMatch.id,
+                                        },
+                                      });
+                                    }
+                                  }}
+                                  className="min-h-[32px] min-w-[32px] rounded-lg bg-[#0E1222] border border-white/10 flex items-center justify-center text-slate-300 hover:text-white disabled:opacity-35"
+                                >
+                                  <ArrowDown className="w-3.5 h-3.5" />
+                                </button>
+                                <select
+                                  aria-label={
+                                    isAr
+                                      ? `مجموعة مباراة ${m.matchNumber}`
+                                      : `Match ${m.matchNumber} group`
+                                  }
+                                  value={m.groupName}
+                                  onChange={(e) =>
+                                    onUpdateMatchup(managedTournament.id, {
+                                      matchId: m.id,
+                                      participantAId: m.participantA?.id || null,
+                                      participantBId: m.participantB?.id || null,
+                                      groupName: e.target.value,
+                                    })
+                                  }
+                                  className="min-h-[32px] bg-[#0E1222] border border-white/10 rounded-lg px-2 text-[11px] text-[#D4FF00]"
+                                >
+                                  {managedActiveGroups.map((gn) => (
+                                    <option key={gn} value={gn}>
+                                      {translateGroupName(gn, lang)}
+                                    </option>
+                                  ))}
+                                </select>
+                              </>
+                            )}
+                            {activeRoundIndex > 0 && (
+                              <span className="text-[11px] text-[#D4FF00] font-semibold">
+                                {translateGroupName(m.groupName, lang)}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Participants */}
+                        {activeRoundIndex === 0 ? (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                             <div
-                              key={m.id}
-                              draggable={activeRoundIndex === 0}
+                              draggable
                               onDragStart={(e: DragEvent<HTMLDivElement>) => {
-                                if (activeRoundIndex !== 0 || dragPayload?.kind === 'slot') return;
+                                e.stopPropagation();
                                 e.dataTransfer.effectAllowed = 'move';
-                                e.dataTransfer.setData('text/plain', m.id);
-                                setDragPayload({ kind: 'match', matchId: m.id });
+                                e.dataTransfer.setData('text/plain', slotAKey);
+                                setDragPayload({ kind: 'slot', matchId: m.id, side: 'A' });
                               }}
                               onDragOver={(e: DragEvent<HTMLDivElement>) => {
-                                if (
-                                  activeRoundIndex !== 0 ||
-                                  dragPayload?.kind !== 'match' ||
-                                  dragPayload.matchId === m.id
-                                )
-                                  return;
+                                if (dragPayload?.kind !== 'slot') return;
                                 e.preventDefault();
+                                e.stopPropagation();
                                 e.dataTransfer.dropEffect = 'move';
-                                if (dragOverMatchId !== m.id) setDragOverMatchId(m.id);
+                                if (dragOverSlotKey !== slotAKey) setDragOverSlotKey(slotAKey);
                               }}
                               onDragLeave={() => {
-                                if (dragOverMatchId === m.id) setDragOverMatchId(null);
+                                if (dragOverSlotKey === slotAKey) setDragOverSlotKey(null);
                               }}
                               onDrop={(e: DragEvent<HTMLDivElement>) => {
-                                if (
-                                  activeRoundIndex !== 0 ||
-                                  dragPayload?.kind !== 'match' ||
-                                  dragPayload.matchId === m.id
-                                )
-                                  return;
+                                if (dragPayload?.kind !== 'slot') return;
                                 e.preventDefault();
+                                e.stopPropagation();
                                 const fromMatchId = dragPayload.matchId;
+                                const fromSide = dragPayload.side;
                                 clearDragState();
-                                onUpdateMatchup(managedTournament.id, {
-                                  reorderMatches: { fromMatchId, toMatchId: m.id },
-                                });
+                                if (fromMatchId !== m.id || fromSide !== 'A') {
+                                  onUpdateMatchup(managedTournament.id, {
+                                    swapSlots: {
+                                      fromMatchId,
+                                      fromSide,
+                                      toMatchId: m.id,
+                                      toSide: 'A',
+                                    },
+                                  });
+                                }
                               }}
                               onDragEnd={clearDragState}
-                              className={`bg-[#070811] rounded-xl p-3.5 space-y-3 border transition-colors ${
-                                isMatchDropTarget
-                                  ? 'border-[#D4FF00] bg-[#D4FF00]/10'
-                                  : m.status === 'completed'
-                                  ? 'border-emerald-500/35'
-                                  : 'border-white/[0.08]'
+                              className={`rounded-lg p-2 border space-y-1.5 ${
+                                dragOverSlotKey === slotAKey
+                                  ? 'border-[#D4FF00] bg-[#D4FF00]/15'
+                                  : 'border-white/[0.08] bg-[#0E1222]'
                               }`}
                             >
-                              {/* Match Header */}
-                              <div className="flex items-center justify-between gap-2 text-xs">
-                                <div className="flex items-center gap-1.5">
-                                  {activeRoundIndex === 0 && (
-                                    <GripVertical className="w-4 h-4 text-slate-500 cursor-grab" />
-                                  )}
-                                  <span className="font-mono-num text-white font-semibold">
-                                    {isAr ? `مواجهة #${m.matchNumber}` : `Match #${m.matchNumber}`}
-                                  </span>
-                                  {m.status === 'completed' && (
-                                    <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300">
-                                      {isAr ? 'مكتملة' : 'Completed'}
-                                    </span>
-                                  )}
-                                </div>
+                              <div className="flex items-center justify-between text-[11px] text-slate-400 cursor-grab">
+                                <span>{isAr ? 'الطرف 1' : 'Side A'}</span>
+                                <GripVertical className="w-3.5 h-3.5 text-slate-500" />
+                              </div>
+                              <select
+                                aria-label={
+                                  isAr
+                                    ? `اختيار الطرف الأول في مباراة ${m.matchNumber}`
+                                    : `Select Side A for match ${m.matchNumber}`
+                                }
+                                value={m.participantA?.id || ''}
+                                onChange={(e) =>
+                                  onUpdateMatchup(managedTournament.id, {
+                                    matchId: m.id,
+                                    participantAId: e.target.value || null,
+                                    participantBId: m.participantB?.id || null,
+                                    groupName: m.groupName,
+                                  })
+                                }
+                                className="w-full min-h-[36px] bg-[#070811] border border-white/10 rounded-lg px-2 text-xs text-white"
+                              >
+                                <option value="">
+                                  {isAr ? '— خانة فارغة —' : '— Empty Slot —'}
+                                </option>
+                                {allRound0Participants.map((p) => (
+                                  <option key={p.id} value={p.id}>
+                                    {p.name} (@{p.username})
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
 
-                                <div className="flex items-center gap-1.5">
-                                  {activeRoundIndex === 0 && (
-                                    <>
-                                      <button
-                                        type="button"
-                                        disabled={idx === 0}
-                                        aria-label={
-                                          isAr
-                                            ? `تحريك مواجهة ${m.matchNumber} لأعلى`
-                                            : `Move match ${m.matchNumber} up`
-                                        }
-                                        onClick={() => {
-                                          const prevMatch = activeRound.matches[idx - 1];
-                                          if (prevMatch) {
-                                            onUpdateMatchup(managedTournament.id, {
-                                              reorderMatches: {
-                                                fromMatchId: m.id,
-                                                toMatchId: prevMatch.id,
-                                              },
-                                            });
-                                          }
-                                        }}
-                                        className="min-h-[32px] min-w-[32px] rounded-lg bg-[#0E1222] border border-white/10 flex items-center justify-center text-slate-300 hover:text-white disabled:opacity-35"
-                                      >
-                                        <ArrowUp className="w-3.5 h-3.5" />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        disabled={idx === activeRound.matches.length - 1}
-                                        aria-label={
-                                          isAr
-                                            ? `تحريك مواجهة ${m.matchNumber} لأسفل`
-                                            : `Move match ${m.matchNumber} down`
-                                        }
-                                        onClick={() => {
-                                          const nextMatch = activeRound.matches[idx + 1];
-                                          if (nextMatch) {
-                                            onUpdateMatchup(managedTournament.id, {
-                                              reorderMatches: {
-                                                fromMatchId: m.id,
-                                                toMatchId: nextMatch.id,
-                                              },
-                                            });
-                                          }
-                                        }}
-                                        className="min-h-[32px] min-w-[32px] rounded-lg bg-[#0E1222] border border-white/10 flex items-center justify-center text-slate-300 hover:text-white disabled:opacity-35"
-                                      >
-                                        <ArrowDown className="w-3.5 h-3.5" />
-                                      </button>
-                                      <select
-                                        aria-label={
-                                          isAr
-                                            ? `مجموعة مواجهة ${m.matchNumber}`
-                                            : `Match ${m.matchNumber} group`
-                                        }
-                                        value={m.groupName}
-                                        onChange={(e) =>
-                                          onUpdateMatchup(managedTournament.id, {
-                                            matchId: m.id,
-                                            participantAId: m.participantA?.id || null,
-                                            participantBId: m.participantB?.id || null,
-                                            groupName: e.target.value,
-                                          })
-                                        }
-                                        className="min-h-[32px] bg-[#0E1222] border border-white/10 rounded-lg px-2 text-[11px] text-[#D4FF00]"
-                                      >
-                                        {managedActiveGroups.map((gn) => (
-                                          <option key={gn} value={gn}>
-                                            {translateGroupName(gn, lang)}
-                                          </option>
-                                        ))}
-                                      </select>
-                                    </>
-                                  )}
-                                  {activeRoundIndex > 0 && (
-                                    <span className="text-[11px] text-[#D4FF00] font-semibold">
-                                      {translateGroupName(m.groupName, lang)}
+                            <div
+                              draggable
+                              onDragStart={(e: DragEvent<HTMLDivElement>) => {
+                                e.stopPropagation();
+                                e.dataTransfer.effectAllowed = 'move';
+                                e.dataTransfer.setData('text/plain', slotBKey);
+                                setDragPayload({ kind: 'slot', matchId: m.id, side: 'B' });
+                              }}
+                              onDragOver={(e: DragEvent<HTMLDivElement>) => {
+                                if (dragPayload?.kind !== 'slot') return;
+                                e.preventDefault();
+                                e.stopPropagation();
+                                e.dataTransfer.dropEffect = 'move';
+                                if (dragOverSlotKey !== slotBKey) setDragOverSlotKey(slotBKey);
+                              }}
+                              onDragLeave={() => {
+                                if (dragOverSlotKey === slotBKey) setDragOverSlotKey(null);
+                              }}
+                              onDrop={(e: DragEvent<HTMLDivElement>) => {
+                                if (dragPayload?.kind !== 'slot') return;
+                                e.preventDefault();
+                                e.stopPropagation();
+                                const fromMatchId = dragPayload.matchId;
+                                const fromSide = dragPayload.side;
+                                clearDragState();
+                                if (fromMatchId !== m.id || fromSide !== 'B') {
+                                  onUpdateMatchup(managedTournament.id, {
+                                    swapSlots: {
+                                      fromMatchId,
+                                      fromSide,
+                                      toMatchId: m.id,
+                                      toSide: 'B',
+                                    },
+                                  });
+                                }
+                              }}
+                              onDragEnd={clearDragState}
+                              className={`rounded-lg p-2 border space-y-1.5 ${
+                                dragOverSlotKey === slotBKey
+                                  ? 'border-[#D4FF00] bg-[#D4FF00]/15'
+                                  : 'border-white/[0.08] bg-[#0E1222]'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between text-[11px] text-slate-400 cursor-grab">
+                                <span>{isAr ? 'الطرف 2' : 'Side B'}</span>
+                                <GripVertical className="w-3.5 h-3.5 text-slate-500" />
+                              </div>
+                              <select
+                                aria-label={
+                                  isAr
+                                    ? `اختيار الطرف الثاني في مباراة ${m.matchNumber}`
+                                    : `Select Side B for match ${m.matchNumber}`
+                                }
+                                value={m.participantB?.id || ''}
+                                onChange={(e) =>
+                                  onUpdateMatchup(managedTournament.id, {
+                                    matchId: m.id,
+                                    participantAId: m.participantA?.id || null,
+                                    participantBId: e.target.value || null,
+                                    groupName: m.groupName,
+                                  })
+                                }
+                                className="w-full min-h-[36px] bg-[#070811] border border-white/10 rounded-lg px-2 text-xs text-white"
+                              >
+                                <option value="">
+                                  {isAr ? '— خانة فارغة —' : '— Empty Slot —'}
+                                </option>
+                                {allRound0Participants.map((p) => (
+                                  <option key={p.id} value={p.id}>
+                                    {p.name} (@{p.username})
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="bg-[#0E1222] border border-white/[0.08] rounded-lg px-3 py-2 space-y-1">
+                            <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 text-xs">
+                              <span
+                                className={`truncate font-semibold text-start ${
+                                  m.participantA ? 'text-white' : 'text-slate-400'
+                                }`}
+                              >
+                                {m.participantA?.name ||
+                                  (isAr ? 'بانتظار المتأهل' : 'Awaiting Qualifier')}
+                              </span>
+                              <span className="text-[#D4FF00] font-extrabold text-[11px] shrink-0">
+                                {isAr ? 'قدام' : 'VS'}
+                              </span>
+                              <span
+                                className={`truncate font-semibold text-end ${
+                                  m.participantB ? 'text-white' : 'text-slate-400'
+                                }`}
+                              >
+                                {m.participantB?.name ||
+                                  (isAr ? 'بانتظار المتأهل' : 'Awaiting Qualifier')}
+                              </span>
+                            </div>
+                            {(!m.participantA || !m.participantB) && (
+                              <div className="text-[10px] text-center text-[#22D3EE] pt-1 border-t border-white/[0.05]">
+                                {!isUnscheduled
+                                  ? isAr
+                                    ? `موعد مسبق محدد (${displaySchedule}) · بانتظار المتأهل`
+                                    : `Pre-scheduled (${displaySchedule}) · Awaiting Qualifier`
+                                  : isAr
+                                  ? 'يمكنك تحديد الموعد مسبقاً بالأسفل أثناء انتظار المتأهل'
+                                  : 'You can pre-schedule this match below while awaiting qualifiers'}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Direct Match Score & Result Entry */}
+                        {m.participantA && m.participantB && (() => {
+                          const hasRoundTwoLegs = activeRound.matches.some(
+                            (tm) => tm.leg === 'ذهاب' || tm.leg === 'عودة'
+                          );
+                          const tieIdxVal =
+                            typeof m.tieIndex === 'number' ? m.tieIndex : Math.floor(idx / 2);
+                          const tieMatches = m.isThirdPlace
+                            ? [m]
+                            : hasRoundTwoLegs
+                            ? activeRound.matches.filter(
+                                (tm, tIdx) =>
+                                  !tm.isThirdPlace &&
+                                  (typeof tm.tieIndex === 'number'
+                                    ? tm.tieIndex === tieIdxVal
+                                    : Math.floor(tIdx / 2) === tieIdxVal)
+                              )
+                            : [m];
+                          const isSingleLegTie = Boolean(
+                            m.isThirdPlace || tieMatches.length <= 1 || m.leg === 'مباراة واحدة'
+                          );
+
+                          return (
+                            <div className="bg-[#0E1222] border border-white/[0.06] rounded-lg p-2.5 space-y-2">
+                              <div className="text-[11px] font-semibold text-slate-300 flex items-center justify-between gap-2">
+                                <span>
+                                  {isAr ? 'تسجيل نتيجة المباراة:' : 'Enter Match Result:'}
+                                </span>
+                                {activeRoundIndex >= 1 && !isSingleLegTie && (() => {
+                                  const firstLeg = tieMatches[0] || m;
+                                  if (!firstLeg.participantA || !firstLeg.participantB) return null;
+                                  const agg = computeTieAggregate(
+                                    tieMatches,
+                                    firstLeg.participantA,
+                                    firstLeg.participantB
+                                  );
+                                  return (
+                                    <span className="font-mono-num text-[10px] text-[#22D3EE]">
+                                      {isAr ? 'المجموع:' : 'Agg:'} {agg.goalsA} - {agg.goalsB}
                                     </span>
-                                  )}
+                                  );
+                                })()}
+                              </div>
+                              <div className="grid grid-cols-2 gap-2">
+                                <div>
+                                  <label className="block text-[10px] text-slate-400 truncate mb-1">
+                                    {isAr
+                                      ? `نتيجة ${m.participantA.name}`
+                                      : `${m.participantA.name} Score`}
+                                  </label>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    value={scoreDraft.scoreA}
+                                    onChange={(e) =>
+                                      setScoreDrafts((prev) => ({
+                                        ...prev,
+                                        [m.id]: { ...scoreDraft, scoreA: e.target.value },
+                                      }))
+                                    }
+                                    placeholder="0"
+                                    className="w-full min-h-[36px] bg-[#070811] border border-white/10 rounded-lg px-2.5 text-xs text-white font-mono-num"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="block text-[10px] text-slate-400 truncate mb-1">
+                                    {isAr
+                                      ? `نتيجة ${m.participantB.name}`
+                                      : `${m.participantB.name} Score`}
+                                  </label>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    value={scoreDraft.scoreB}
+                                    onChange={(e) =>
+                                      setScoreDrafts((prev) => ({
+                                        ...prev,
+                                        [m.id]: { ...scoreDraft, scoreB: e.target.value },
+                                      }))
+                                    }
+                                    placeholder="0"
+                                    className="w-full min-h-[36px] bg-[#070811] border border-white/10 rounded-lg px-2.5 text-xs text-white font-mono-num"
+                                  />
                                 </div>
                               </div>
 
-                              {/* Participants */}
-                              {activeRoundIndex === 0 ? (
-                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                                  <div
-                                    draggable
-                                    onDragStart={(e: DragEvent<HTMLDivElement>) => {
-                                      e.stopPropagation();
-                                      e.dataTransfer.effectAllowed = 'move';
-                                      e.dataTransfer.setData('text/plain', slotAKey);
-                                      setDragPayload({ kind: 'slot', matchId: m.id, side: 'A' });
-                                    }}
-                                    onDragOver={(e: DragEvent<HTMLDivElement>) => {
-                                      if (dragPayload?.kind !== 'slot') return;
-                                      e.preventDefault();
-                                      e.stopPropagation();
-                                      e.dataTransfer.dropEffect = 'move';
-                                      if (dragOverSlotKey !== slotAKey) setDragOverSlotKey(slotAKey);
-                                    }}
-                                    onDragLeave={() => {
-                                      if (dragOverSlotKey === slotAKey) setDragOverSlotKey(null);
-                                    }}
-                                    onDrop={(e: DragEvent<HTMLDivElement>) => {
-                                      if (dragPayload?.kind !== 'slot') return;
-                                      e.preventDefault();
-                                      e.stopPropagation();
-                                      const fromMatchId = dragPayload.matchId;
-                                      const fromSide = dragPayload.side;
-                                      clearDragState();
-                                      if (fromMatchId !== m.id || fromSide !== 'A') {
-                                        onUpdateMatchup(managedTournament.id, {
-                                          swapSlots: {
-                                            fromMatchId,
-                                            fromSide,
-                                            toMatchId: m.id,
-                                            toSide: 'A',
-                                          },
-                                        });
-                                      }
-                                    }}
-                                    onDragEnd={clearDragState}
-                                    className={`rounded-lg p-2 border space-y-1.5 ${
-                                      dragOverSlotKey === slotAKey
-                                        ? 'border-[#D4FF00] bg-[#D4FF00]/15'
-                                        : 'border-white/[0.08] bg-[#0E1222]'
-                                    }`}
-                                  >
-                                    <div className="flex items-center justify-between text-[11px] text-slate-400 cursor-grab">
-                                      <span>{isAr ? 'الطرف 1' : 'Side A'}</span>
-                                      <GripVertical className="w-3.5 h-3.5 text-slate-500" />
-                                    </div>
-                                    <select
-                                      aria-label={
-                                        isAr
-                                          ? `اختيار الطرف الأول في مواجهة ${m.matchNumber}`
-                                          : `Select Side A for match ${m.matchNumber}`
-                                      }
-                                      value={m.participantA?.id || ''}
-                                      onChange={(e) =>
-                                        onUpdateMatchup(managedTournament.id, {
-                                          matchId: m.id,
-                                          participantAId: e.target.value || null,
-                                          participantBId: m.participantB?.id || null,
-                                          groupName: m.groupName,
-                                        })
-                                      }
-                                      className="w-full min-h-[36px] bg-[#070811] border border-white/10 rounded-lg px-2 text-xs text-white"
-                                    >
-                                      <option value="">
-                                        {isAr ? '— خانة فارغة —' : '— Empty Slot —'}
-                                      </option>
-                                      {allRound0Participants.map((p) => (
-                                        <option key={p.id} value={p.id}>
-                                          {p.name} (@{p.username})
-                                        </option>
-                                      ))}
-                                    </select>
-                                  </div>
+                              {activeRoundIndex >= 1 && (() => {
+                                const draftA = scoreDraft.scoreA !== '' ? Number(scoreDraft.scoreA) : null;
+                                const draftB = scoreDraft.scoreB !== '' ? Number(scoreDraft.scoreB) : null;
+                                const penAStr = scoreDraft.penaltyA ?? '';
+                                const penBStr = scoreDraft.penaltyB ?? '';
+                                const penANum = penAStr !== '' ? Number(penAStr) : null;
+                                const penBNum = penBStr !== '' ? Number(penBStr) : null;
 
-                                  <div
-                                    draggable
-                                    onDragStart={(e: DragEvent<HTMLDivElement>) => {
-                                      e.stopPropagation();
-                                      e.dataTransfer.effectAllowed = 'move';
-                                      e.dataTransfer.setData('text/plain', slotBKey);
-                                      setDragPayload({ kind: 'slot', matchId: m.id, side: 'B' });
-                                    }}
-                                    onDragOver={(e: DragEvent<HTMLDivElement>) => {
-                                      if (dragPayload?.kind !== 'slot') return;
-                                      e.preventDefault();
-                                      e.stopPropagation();
-                                      e.dataTransfer.dropEffect = 'move';
-                                      if (dragOverSlotKey !== slotBKey) setDragOverSlotKey(slotBKey);
-                                    }}
-                                    onDragLeave={() => {
-                                      if (dragOverSlotKey === slotBKey) setDragOverSlotKey(null);
-                                    }}
-                                    onDrop={(e: DragEvent<HTMLDivElement>) => {
-                                      if (dragPayload?.kind !== 'slot') return;
-                                      e.preventDefault();
-                                      e.stopPropagation();
-                                      const fromMatchId = dragPayload.matchId;
-                                      const fromSide = dragPayload.side;
-                                      clearDragState();
-                                      if (fromMatchId !== m.id || fromSide !== 'B') {
-                                        onUpdateMatchup(managedTournament.id, {
-                                          swapSlots: {
-                                            fromMatchId,
-                                            fromSide,
-                                            toMatchId: m.id,
-                                            toSide: 'B',
-                                          },
-                                        });
-                                      }
-                                    }}
-                                    onDragEnd={clearDragState}
-                                    className={`rounded-lg p-2 border space-y-1.5 ${
-                                      dragOverSlotKey === slotBKey
-                                        ? 'border-[#D4FF00] bg-[#D4FF00]/15'
-                                        : 'border-white/[0.08] bg-[#0E1222]'
-                                    }`}
-                                  >
-                                    <div className="flex items-center justify-between text-[11px] text-slate-400 cursor-grab">
-                                      <span>{isAr ? 'الطرف 2' : 'Side B'}</span>
-                                      <GripVertical className="w-3.5 h-3.5 text-slate-500" />
-                                    </div>
-                                    <select
-                                      aria-label={
-                                        isAr
-                                          ? `اختيار الطرف الثاني في مواجهة ${m.matchNumber}`
-                                          : `Select Side B for match ${m.matchNumber}`
-                                      }
-                                      value={m.participantB?.id || ''}
-                                      onChange={(e) =>
-                                        onUpdateMatchup(managedTournament.id, {
-                                          matchId: m.id,
-                                          participantAId: m.participantA?.id || null,
-                                          participantBId: e.target.value || null,
-                                          groupName: m.groupName,
-                                        })
-                                      }
-                                      className="w-full min-h-[36px] bg-[#070811] border border-white/10 rounded-lg px-2 text-xs text-white"
-                                    >
-                                      <option value="">
-                                        {isAr ? '— خانة فارغة —' : '— Empty Slot —'}
-                                      </option>
-                                      {allRound0Participants.map((p) => (
-                                        <option key={p.id} value={p.id}>
-                                          {p.name} (@{p.username})
-                                        </option>
-                                      ))}
-                                    </select>
-                                  </div>
-                                </div>
-                              ) : (
-                                <div className="grid grid-cols-2 gap-2 text-xs">
-                                  <div className="bg-[#0E1222] border border-white/[0.08] rounded-lg px-3 py-2 truncate text-white">
-                                    {m.participantA?.name ||
-                                      (isAr ? 'بانتظار المتأهل' : 'Awaiting Qualifier')}
-                                  </div>
-                                  <div className="bg-[#0E1222] border border-white/[0.08] rounded-lg px-3 py-2 truncate text-white">
-                                    {m.participantB?.name ||
-                                      (isAr ? 'بانتظار المتأهل' : 'Awaiting Qualifier')}
-                                  </div>
-                                </div>
-                              )}
-
-                              {/* Direct Match Score & Result Entry */}
-                              {m.participantA && m.participantB && (
-                                <div className="bg-[#0E1222] border border-white/[0.06] rounded-lg p-2.5 space-y-2">
-                                  <div className="text-[11px] font-semibold text-slate-300">
-                                    {isAr ? 'تسجيل نتيجة المباراة:' : 'Enter Match Result:'}
-                                  </div>
-                                  <div className="grid grid-cols-2 gap-2">
-                                    <div>
-                                      <label className="block text-[10px] text-slate-400 truncate mb-1">
-                                        {isAr
-                                          ? `نتيجة ${m.participantA.name}`
-                                          : `${m.participantA.name} Score`}
-                                      </label>
-                                      <input
-                                        type="number"
-                                        min={0}
-                                        value={scoreDraft.scoreA}
+                                if (isSingleLegTie) {
+                                  if (draftA === null || draftB === null || draftA !== draftB) {
+                                    return null;
+                                  }
+                                  const autoPenWinner =
+                                    penANum !== null && penBNum !== null && penANum !== penBNum
+                                      ? penANum > penBNum
+                                        ? m.participantA
+                                        : m.participantB
+                                      : null;
+                                  const selectedWinnerObj =
+                                    autoPenWinner ||
+                                    (scoreDraft.winnerId === m.participantA.id
+                                      ? m.participantA
+                                      : scoreDraft.winnerId === m.participantB.id
+                                      ? m.participantB
+                                      : null);
+                                  return (
+                                    <div className="rounded-lg border border-amber-400/45 bg-amber-400/[0.08] p-2.5 space-y-2">
+                                      <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-amber-300">
+                                        <span>
+                                          {isAr
+                                            ? `تعادل (${draftA} - ${draftB}) — ركلات الترجيح (بنلتي)`
+                                            : `Draw (${draftA} - ${draftB}) — Penalty Shootout`}
+                                        </span>
+                                        {selectedWinnerObj && (
+                                          <span className="text-[#D4FF00]">
+                                            {isAr
+                                              ? `الفائز: ${selectedWinnerObj.name}`
+                                              : `Winner: ${selectedWinnerObj.name}`}
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="grid grid-cols-2 gap-2">
+                                        <div>
+                                          <label className="block text-[10px] text-amber-200/80 truncate mb-1">
+                                            {isAr
+                                              ? `بنلتي ${m.participantA.name}`
+                                              : `${m.participantA.name} Pens`}
+                                          </label>
+                                          <input
+                                            type="number"
+                                            min={0}
+                                            value={penAStr}
+                                            onChange={(e) => {
+                                              const nextPenA = e.target.value;
+                                              const pA = nextPenA !== '' ? Number(nextPenA) : null;
+                                              const pB = penBNum;
+                                              const nextWinner =
+                                                pA !== null && pB !== null && pA !== pB
+                                                  ? pA > pB
+                                                    ? m.participantA!.id
+                                                    : m.participantB!.id
+                                                  : scoreDraft.winnerId;
+                                              setScoreDrafts((prev) => ({
+                                                ...prev,
+                                                [m.id]: {
+                                                  ...scoreDraft,
+                                                  penaltyA: nextPenA,
+                                                  winnerId: nextWinner,
+                                                  tieWinnerId: nextWinner,
+                                                },
+                                              }));
+                                            }}
+                                            placeholder="0"
+                                            className="w-full min-h-[34px] bg-[#070811] border border-amber-400/35 rounded-lg px-2.5 text-xs text-white font-mono-num"
+                                          />
+                                        </div>
+                                        <div>
+                                          <label className="block text-[10px] text-amber-200/80 truncate mb-1">
+                                            {isAr
+                                              ? `بنلتي ${m.participantB.name}`
+                                              : `${m.participantB.name} Pens`}
+                                          </label>
+                                          <input
+                                            type="number"
+                                            min={0}
+                                            value={penBStr}
+                                            onChange={(e) => {
+                                              const nextPenB = e.target.value;
+                                              const pA = penANum;
+                                              const pB = nextPenB !== '' ? Number(nextPenB) : null;
+                                              const nextWinner =
+                                                pA !== null && pB !== null && pA !== pB
+                                                  ? pA > pB
+                                                    ? m.participantA!.id
+                                                    : m.participantB!.id
+                                                  : scoreDraft.winnerId;
+                                              setScoreDrafts((prev) => ({
+                                                ...prev,
+                                                [m.id]: {
+                                                  ...scoreDraft,
+                                                  penaltyB: nextPenB,
+                                                  winnerId: nextWinner,
+                                                  tieWinnerId: nextWinner,
+                                                },
+                                              }));
+                                            }}
+                                            placeholder="0"
+                                            className="w-full min-h-[34px] bg-[#070811] border border-amber-400/35 rounded-lg px-2.5 text-xs text-white font-mono-num"
+                                          />
+                                        </div>
+                                      </div>
+                                      <select
+                                        aria-label={isAr ? 'الفائز بركلات الترجيح' : 'Penalties winner'}
+                                        value={scoreDraft.winnerId || ''}
                                         onChange={(e) =>
                                           setScoreDrafts((prev) => ({
                                             ...prev,
-                                            [m.id]: { ...scoreDraft, scoreA: e.target.value },
+                                            [m.id]: {
+                                              ...scoreDraft,
+                                              winnerId: e.target.value,
+                                              tieWinnerId: e.target.value,
+                                            },
                                           }))
                                         }
-                                        placeholder="0"
-                                        className="w-full min-h-[36px] bg-[#070811] border border-white/10 rounded-lg px-2.5 text-xs text-white font-mono-num"
-                                      />
+                                        className="w-full min-h-[34px] bg-[#070811] border border-[#D4FF00]/40 rounded-lg px-2 text-xs text-[#D4FF00]"
+                                      >
+                                        <option value="">
+                                          {m.isThirdPlace
+                                            ? isAr
+                                              ? 'أو اختر الفائز بالبنلتي لحسم المركز الثالث'
+                                              : 'Or pick penalty winner for 3rd Place'
+                                            : activeRound.matches.length === 1
+                                            ? isAr
+                                              ? 'أو اختر البطل بالبنلتي لحسم النهائي'
+                                              : 'Or pick penalty winner for Final'
+                                            : isAr
+                                            ? 'أو اختر الفائز بالبنلتي'
+                                            : 'Or pick penalty winner'}
+                                        </option>
+                                        <option value={m.participantA.id}>{m.participantA.name}</option>
+                                        <option value={m.participantB.id}>{m.participantB.name}</option>
+                                      </select>
                                     </div>
-                                    <div>
-                                      <label className="block text-[10px] text-slate-400 truncate mb-1">
-                                        {isAr
-                                          ? `نتيجة ${m.participantB.name}`
-                                          : `${m.participantB.name} Score`}
-                                      </label>
-                                      <input
-                                        type="number"
-                                        min={0}
-                                        value={scoreDraft.scoreB}
-                                        onChange={(e) =>
-                                          setScoreDrafts((prev) => ({
-                                            ...prev,
-                                            [m.id]: { ...scoreDraft, scoreB: e.target.value },
-                                          }))
-                                        }
-                                        placeholder="0"
-                                        className="w-full min-h-[36px] bg-[#070811] border border-white/10 rounded-lg px-2.5 text-xs text-white font-mono-num"
-                                      />
-                                    </div>
-                                  </div>
+                                  );
+                                }
 
-                                  <div className="flex flex-wrap items-center gap-2">
-                                    <button
-                                      type="button"
-                                      disabled={
-                                        savingResultId === m.id ||
-                                        scoreDraft.scoreA === '' ||
-                                        scoreDraft.scoreB === ''
+                                const tieMatchesDraft = tieMatches.map((tm) =>
+                                  tm.id === m.id && draftA !== null && draftB !== null
+                                    ? {
+                                        ...tm,
+                                        scoreA: draftA,
+                                        scoreB: draftB,
+                                        penaltyA: penANum,
+                                        penaltyB: penBNum,
+                                        status: 'completed' as const,
                                       }
-                                      onClick={async () => {
-                                        setSavingResultId(m.id);
-                                        try {
-                                          const res = await onSaveMatchResult(
-                                            managedTournament.id,
-                                            m.id,
-                                            {
-                                              scoreA: Number(scoreDraft.scoreA),
-                                              scoreB: Number(scoreDraft.scoreB),
-                                              winnerId: scoreDraft.winnerId || null,
-                                              autoAiRank: autoAiPlaceOnSave,
-                                            }
-                                          );
-                                          if (res.ok && res.aiSummaryAr) {
-                                            setAiDirectSummary(res.aiSummaryAr);
-                                          }
-                                        } finally {
-                                          setSavingResultId(null);
-                                        }
-                                      }}
-                                      className="flex-1 min-h-[36px] px-3 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:bg-slate-700 disabled:text-slate-400 text-[#070811] text-[11px] font-bold flex items-center justify-center gap-1.5"
-                                    >
-                                      <Check className="w-3.5 h-3.5" />
+                                    : tm
+                                );
+                                const firstLeg = tieMatchesDraft[0] || m;
+                                if (!firstLeg.participantA || !firstLeg.participantB) return null;
+                                const agg = computeTieAggregate(
+                                  tieMatchesDraft,
+                                  firstLeg.participantA,
+                                  firstLeg.participantB
+                                );
+                                const bothLegsHaveScores = tieMatchesDraft.every(
+                                  (tm) => tm.scoreA !== null && tm.scoreB !== null
+                                );
+                                const isAggregateTied =
+                                  bothLegsHaveScores && agg.goalsA === agg.goalsB;
+                                if (!isAggregateTied) return null;
+                                const selectedTieWinnerId =
+                                  scoreDraft.tieWinnerId ||
+                                  (penANum !== null && penBNum !== null && penANum !== penBNum
+                                    ? penANum > penBNum
+                                      ? m.participantA.id
+                                      : m.participantB.id
+                                    : '');
+                                const selectedTieWinner =
+                                  selectedTieWinnerId === m.participantA.id
+                                    ? m.participantA
+                                    : selectedTieWinnerId === m.participantB.id
+                                    ? m.participantB
+                                    : null;
+                                return (
+                                  <div className="rounded-lg border border-amber-400/45 bg-amber-400/[0.08] p-2.5 space-y-2">
+                                    <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-amber-300">
                                       <span>
-                                        {savingResultId === m.id
-                                          ? isAr
-                                            ? 'جاري الحفظ وحساب الترتيب...'
-                                            : 'Saving & Calculating...'
-                                          : activeRoundIndex === 0 && autoAiPlaceOnSave
-                                          ? isAr
-                                            ? 'حفظ النتيجة + حساب الأول وفارق الأهداف بالـ AI'
-                                            : 'Save Score + AI Leader & GD'
-                                          : isAr
-                                          ? 'حفظ النتيجة'
-                                          : 'Save Score'}
+                                        {isAr
+                                          ? `تعادل المجموع (${agg.goalsA} - ${agg.goalsB}) — ركلات الترجيح (بنلتي)`
+                                          : `Aggregate Tied (${agg.goalsA} - ${agg.goalsB}) — Penalties`}
                                       </span>
-                                    </button>
-                                  </div>
-                                </div>
-                              )}
-
-                              {/* Admin Schedule & Leg Controls */}
-                              <div className="pt-2 border-t border-white/[0.06] space-y-2">
-                                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                                  <div className="flex items-center gap-1.5">
-                                    <Calendar className="w-3.5 h-3.5 text-[#D4FF00]" />
-                                    <span className="text-slate-400">
-                                      {isAr ? 'الموعد:' : 'Schedule:'}
-                                    </span>
-                                    <span
-                                      className={`font-semibold ${
-                                        isUnscheduled ? 'text-[#22D3EE]' : 'text-emerald-300'
-                                      }`}
-                                    >
-                                      {displaySchedule}
-                                    </span>
-                                  </div>
-
-                                  <select
-                                    aria-label={
-                                      isAr
-                                        ? `نوع الجولة لمواجهة ${m.matchNumber}`
-                                        : `Match ${m.matchNumber} leg type`
-                                    }
-                                    value={m.leg || 'مباراة واحدة'}
-                                    onChange={(e) =>
-                                      onUpdateMatchSchedule(
-                                        managedTournament.id,
-                                        m.id,
-                                        rawSchedule,
-                                        e.target.value as BracketMatch['leg']
-                                      )
-                                    }
-                                    className="min-h-[30px] bg-[#0E1222] border border-white/10 rounded-lg px-2 text-[11px] text-slate-200"
-                                  >
-                                    <option value="ذهاب">{translateLeg('ذهاب', lang)}</option>
-                                    <option value="عودة">{translateLeg('عودة', lang)}</option>
-                                    <option value="مباراة واحدة">
-                                      {translateLeg('مباراة واحدة', lang)}
-                                    </option>
-                                  </select>
-                                </div>
-
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <div className="relative flex-1 min-w-[150px]">
-                                    <Clock className="w-3.5 h-3.5 text-slate-500 absolute start-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                                    <input
-                                      type="text"
-                                      value={draftSchedule}
+                                      {selectedTieWinner && (
+                                        <span className="text-[#D4FF00]">
+                                          {isAr
+                                            ? `المتأهل: ${selectedTieWinner.name}`
+                                            : `Adv: ${selectedTieWinner.name}`}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="grid grid-cols-2 gap-2">
+                                      <div>
+                                        <label className="block text-[10px] text-amber-200/80 truncate mb-1">
+                                          {isAr
+                                            ? `بنلتي ${m.participantA.name}`
+                                            : `${m.participantA.name} Pens`}
+                                        </label>
+                                        <input
+                                          type="number"
+                                          min={0}
+                                          value={penAStr}
+                                          onChange={(e) => {
+                                            const nextPenA = e.target.value;
+                                            const pA = nextPenA !== '' ? Number(nextPenA) : null;
+                                            const pB = penBNum;
+                                            const nextWinner =
+                                              pA !== null && pB !== null && pA !== pB
+                                                ? pA > pB
+                                                  ? m.participantA!.id
+                                                  : m.participantB!.id
+                                                : scoreDraft.tieWinnerId || '';
+                                            setScoreDrafts((prev) => ({
+                                              ...prev,
+                                              [m.id]: {
+                                                ...scoreDraft,
+                                                penaltyA: nextPenA,
+                                                tieWinnerId: nextWinner,
+                                              },
+                                            }));
+                                          }}
+                                          placeholder="0"
+                                          className="w-full min-h-[34px] bg-[#070811] border border-amber-400/35 rounded-lg px-2.5 text-xs text-white font-mono-num"
+                                        />
+                                      </div>
+                                      <div>
+                                        <label className="block text-[10px] text-amber-200/80 truncate mb-1">
+                                          {isAr
+                                            ? `بنلتي ${m.participantB.name}`
+                                            : `${m.participantB.name} Pens`}
+                                        </label>
+                                        <input
+                                          type="number"
+                                          min={0}
+                                          value={penBStr}
+                                          onChange={(e) => {
+                                            const nextPenB = e.target.value;
+                                            const pA = penANum;
+                                            const pB = nextPenB !== '' ? Number(nextPenB) : null;
+                                            const nextWinner =
+                                              pA !== null && pB !== null && pA !== pB
+                                                ? pA > pB
+                                                  ? m.participantA!.id
+                                                  : m.participantB!.id
+                                                : scoreDraft.tieWinnerId || '';
+                                            setScoreDrafts((prev) => ({
+                                              ...prev,
+                                              [m.id]: {
+                                                ...scoreDraft,
+                                                penaltyB: nextPenB,
+                                                tieWinnerId: nextWinner,
+                                              },
+                                            }));
+                                          }}
+                                          placeholder="0"
+                                          className="w-full min-h-[34px] bg-[#070811] border border-amber-400/35 rounded-lg px-2.5 text-xs text-white font-mono-num"
+                                        />
+                                      </div>
+                                    </div>
+                                    <select
+                                      aria-label={
+                                        isAr
+                                          ? 'اختر المتأهل بركلات الترجيح'
+                                          : 'Pick penalty shootout qualifier'
+                                      }
+                                      value={selectedTieWinnerId}
                                       onChange={(e) =>
-                                        setScheduleDrafts((prev) => ({
+                                        setScoreDrafts((prev) => ({
                                           ...prev,
-                                          [m.id]: e.target.value,
+                                          [m.id]: { ...scoreDraft, tieWinnerId: e.target.value },
                                         }))
                                       }
-                                      onKeyDown={async (e) => {
-                                        if (e.key === 'Enter') {
-                                          setSavingScheduleId(m.id);
-                                          try {
-                                            await onUpdateMatchSchedule(
-                                              managedTournament.id,
-                                              m.id,
-                                              draftSchedule
-                                            );
-                                          } finally {
-                                            setSavingScheduleId(null);
-                                          }
-                                        }
-                                      }}
-                                      placeholder={
-                                        isAr
-                                          ? 'حدد الموعد (مثال: الجمعة 9:00 م)'
-                                          : 'Set time (e.g., Friday 9:00 PM)'
-                                      }
-                                      className="w-full min-h-[36px] bg-[#0E1222] border border-white/10 rounded-lg ps-8 pe-2.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-[#D4FF00]"
-                                    />
+                                      className="w-full min-h-[34px] bg-[#070811] border border-[#D4FF00]/40 rounded-lg px-2 text-xs text-[#D4FF00]"
+                                    >
+                                      <option value="">
+                                        {isAr
+                                          ? `أو اختر المتأهل بالبنلتي (${agg.goalsA}-${agg.goalsB})`
+                                          : `Or pick penalty qualifier (${agg.goalsA}-${agg.goalsB})`}
+                                      </option>
+                                      <option value={m.participantA.id}>
+                                        {m.participantA.name}
+                                      </option>
+                                      <option value={m.participantB.id}>
+                                        {m.participantB.name}
+                                      </option>
+                                    </select>
                                   </div>
+                                );
+                              })()}
 
-                                  <button
-                                    type="button"
-                                    disabled={savingScheduleId === m.id}
-                                    onClick={async () => {
-                                      setSavingScheduleId(m.id);
-                                      try {
-                                        const res = await onUpdateMatchSchedule(
-                                          managedTournament.id,
-                                          m.id,
-                                          draftSchedule
-                                        );
-                                        if (res?.mailtoLinks?.length) {
-                                          setMatchMailtoLinks((prev) => ({
-                                            ...prev,
-                                            [m.id]: res.mailtoLinks!,
-                                          }));
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={
+                                    savingResultId === m.id ||
+                                    scoreDraft.scoreA === '' ||
+                                    scoreDraft.scoreB === ''
+                                  }
+                                  onClick={async () => {
+                                    setSavingResultId(m.id);
+                                    try {
+                                      const pAStr = scoreDraft.penaltyA ?? '';
+                                      const pBStr = scoreDraft.penaltyB ?? '';
+                                      const hasPens = pAStr !== '' && pBStr !== '';
+                                      const pA = hasPens ? Number(pAStr) : null;
+                                      const pB = hasPens ? Number(pBStr) : null;
+                                      const penAutoWinnerId =
+                                        pA !== null && pB !== null && pA !== pB && m.participantA && m.participantB
+                                          ? pA > pB
+                                            ? m.participantA.id
+                                            : m.participantB.id
+                                          : null;
+                                      const chosenTieWinner =
+                                        penAutoWinnerId ||
+                                        (isSingleLegTie
+                                          ? scoreDraft.winnerId || scoreDraft.tieWinnerId || null
+                                          : scoreDraft.tieWinnerId || null);
+                                      const res = await onSaveMatchResult(
+                                        managedTournament.id,
+                                        m.id,
+                                        {
+                                          scoreA: Number(scoreDraft.scoreA),
+                                          scoreB: Number(scoreDraft.scoreB),
+                                          penaltyA: pA,
+                                          penaltyB: pB,
+                                          decidedByPenalties: Boolean(
+                                            hasPens ||
+                                              (activeRoundIndex >= 1 &&
+                                                (isSingleLegTie
+                                                  ? Number(scoreDraft.scoreA) === Number(scoreDraft.scoreB) &&
+                                                    Boolean(chosenTieWinner)
+                                                  : Boolean(chosenTieWinner)))
+                                          ),
+                                          winnerId: isSingleLegTie
+                                            ? scoreDraft.winnerId || penAutoWinnerId || null
+                                            : scoreDraft.winnerId || null,
+                                          tieWinnerId: chosenTieWinner,
+                                          autoAiRank: autoAiPlaceOnSave,
                                         }
-                                        if (
-                                          !emailServiceConfigured &&
-                                          draftSchedule.trim() &&
-                                          res?.emailTargets?.length &&
-                                          onSendViaGmailOAuth
-                                        ) {
-                                          setPendingGmailConfirm({
-                                            matchLabel: `${managedTournament.title} — #${m.matchNumber}`,
-                                            scheduledAt: draftSchedule.trim(),
-                                            targets: res.emailTargets,
-                                          });
-                                        }
-                                      } finally {
-                                        setSavingScheduleId(null);
+                                      );
+                                      if (res.ok && res.aiSummaryAr) {
+                                        setAiDirectSummary(res.aiSummaryAr);
                                       }
-                                    }}
-                                    className="min-h-[36px] px-3 rounded-lg bg-[#D4FF00] hover:bg-[#E2FF4D] disabled:bg-slate-700 text-[#070811] text-[11px] font-bold whitespace-nowrap"
-                                  >
-                                    {savingScheduleId === m.id
+                                    } finally {
+                                      setSavingResultId(null);
+                                    }
+                                  }}
+                                  className="flex-1 min-h-[36px] px-3 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:bg-slate-700 disabled:text-slate-400 text-[#070811] text-[11px] font-bold flex items-center justify-center gap-1.5"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                  <span>
+                                    {savingResultId === m.id
                                       ? isAr
-                                        ? 'جاري الحفظ...'
+                                        ? 'جاري الحفظ والتأهيل...'
                                         : 'Saving...'
+                                      : activeRoundIndex === 0
+                                      ? isAr
+                                        ? 'حفظ النتيجة (تأهل مباشر للأول والثاني)'
+                                        : 'Save Score (Auto-Qualify Top 2)'
                                       : isAr
-                                      ? 'حفظ الموعد'
-                                      : 'Save Time'}
-                                  </button>
-
-                                  {!isUnscheduled && (
-                                    <button
-                                      type="button"
-                                      disabled={savingScheduleId === m.id}
-                                      onClick={async () => {
-                                        setSavingScheduleId(m.id);
-                                        try {
-                                          setScheduleDrafts((prev) => ({ ...prev, [m.id]: '' }));
-                                          await onUpdateMatchSchedule(
-                                            managedTournament.id,
-                                            m.id,
-                                            ''
-                                          );
-                                        } finally {
-                                          setSavingScheduleId(null);
-                                        }
-                                      }}
-                                      className="min-h-[36px] px-2.5 rounded-lg border border-white/10 hover:border-[#D4FF00]/40 text-[11px] text-slate-300 hover:text-[#22D3EE] whitespace-nowrap"
-                                    >
-                                      {isAr ? 'لم يتحدد' : 'Reset TBD'}
-                                    </button>
-                                  )}
-
-                                  {(m.participantA || m.participantB) && (
-                                    <button
-                                      type="button"
-                                      disabled={notifyingMatchId === m.id}
-                                      onClick={async () => {
-                                        setNotifyingMatchId(m.id);
-                                        try {
-                                          const res = await onNotifyMatch(
-                                            managedTournament.id,
-                                            m.id
-                                          );
-                                          if (res.mailtoLinks?.length) {
-                                            setMatchMailtoLinks((prev) => ({
-                                              ...prev,
-                                              [m.id]: res.mailtoLinks!,
-                                            }));
-                                          }
-                                          if (
-                                            !emailServiceConfigured &&
-                                            res.emailTargets?.length &&
-                                            onSendViaGmailOAuth
-                                          ) {
-                                            setPendingGmailConfirm({
-                                              matchLabel: `${managedTournament.title} — #${m.matchNumber}`,
-                                              scheduledAt:
-                                                draftSchedule.trim() ||
-                                                m.scheduledAt ||
-                                                (isAr ? 'لم يتحدد' : 'TBD'),
-                                              targets: res.emailTargets,
-                                            });
-                                          }
-                                        } finally {
-                                          setNotifyingMatchId(null);
-                                        }
-                                      }}
-                                      className="min-h-[36px] px-2.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/40 text-sky-300 text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap"
-                                    >
-                                      <Mail className="w-3.5 h-3.5" />
-                                      <span>
-                                        {notifyingMatchId === m.id
-                                          ? isAr
-                                            ? 'جاري التحضير...'
-                                            : 'Preparing...'
-                                          : isAr
-                                          ? 'إرسال عبر Gmail'
-                                          : 'Send via Gmail'}
-                                      </span>
-                                    </button>
-                                  )}
-                                </div>
-
-                                {matchMailtoLinks[m.id]?.length ? (
-                                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                                    <span className="text-[10px] text-slate-400">
-                                      {isAr ? 'إرسال يدوي عبر بريدك:' : 'Manual mailto links:'}
-                                    </span>
-                                    {matchMailtoLinks[m.id].map((link) => (
-                                      <a
-                                        key={link.email}
-                                        href={link.url}
-                                        className="px-2 py-1 rounded bg-[#0E1222] border border-white/15 hover:border-[#D4FF00] text-[10px] text-[#22D3EE]"
-                                      >
-                                        {isAr ? `إيميل ${link.name}` : `Email ${link.name}`}
-                                      </a>
-                                    ))}
-                                  </div>
-                                ) : null}
+                                      ? 'حفظ النتيجة'
+                                      : 'Save Score'}
+                                  </span>
+                                </button>
                               </div>
                             </div>
                           );
-                        })}
-                    </div>
-                  </div>
-                )}
-              </section>
+                        })()}
 
-              {/* Screenshot Review Queue + Declare Winner */}
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-                <section className="lg:col-span-7 bg-[#0E1222] border border-white/[0.08] rounded-2xl p-6 space-y-5">
-                  <div className="flex items-center justify-between">
-                    <h2 className="text-lg font-bold text-white">
-                      {isAr ? 'مراجعة صور نتائج اللاعبين' : 'Player Result Screenshots'}
-                    </h2>
-                    <span className="text-xs text-slate-400 tabular-nums">
-                      {isAr
-                        ? `${pendingSubmissions.length} قيد الانتظار`
-                        : `${pendingSubmissions.length} pending`}
-                    </span>
-                  </div>
-
-                  {submissions.length === 0 ? (
-                    <p className="text-sm text-slate-400 py-6 text-center">
-                      {isAr
-                        ? 'لا توجد صور نتائج مرفوعة حالياً.'
-                        : 'No result screenshots uploaded yet.'}
-                    </p>
-                  ) : (
-                    <div className="space-y-4">
-                      {submissions.map((sub) => (
-                        <div
-                          key={sub.id}
-                          className="bg-[#070811] border border-white/[0.08] rounded-2xl p-4 space-y-3"
-                        >
-                          <div className="flex flex-wrap items-start justify-between gap-2">
-                            <div>
-                              <div className="text-xs text-[#D4FF00] font-medium">
-                                {sub.tournamentTitle}
-                              </div>
-                              <div className="text-sm font-bold text-white mt-0.5">
-                                {sub.matchLabel}
-                              </div>
-                              <div className="text-xs text-slate-400 mt-1">
-                                {isAr ? 'مقدم من:' : 'Submitted by:'} {sub.submittedBy} ·{' '}
-                                {isAr ? 'النتيجة:' : 'Score:'}{' '}
-                                <span className="font-mono-num text-white font-semibold">
-                                  {sub.scoreA} - {sub.scoreB}
-                                </span>
-                              </div>
+                        {/* Admin Date+Time (Day/Year/Hour) Scheduler -> Upcoming until match time -> Live */}
+                        <div className="pt-2 border-t border-white/[0.06] space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <Calendar className="w-3.5 h-3.5 text-[#D4FF00] shrink-0" />
+                              <span className="text-slate-400">
+                                {isAr ? 'الموعد:' : 'Schedule:'}
+                              </span>
+                              <span
+                                className={`font-semibold truncate ${
+                                  isUnscheduled ? 'text-[#22D3EE]' : 'text-emerald-300'
+                                }`}
+                              >
+                                {displaySchedule}
+                              </span>
                             </div>
 
-                            <span
-                              className={`text-xs font-semibold ${
-                                sub.status === 'approved'
-                                  ? 'text-emerald-400'
-                                  : sub.status === 'rejected'
-                                  ? 'text-rose-400'
-                                  : 'text-[#D4FF00]'
-                              }`}
-                            >
-                              {translateSubmissionStatus(sub.status, lang)}
-                            </span>
-                          </div>
-
-                          <div className="rounded-xl overflow-hidden border border-white/10 h-44 bg-[#0E1222]">
-                            <SafeImage
-                              src={sub.screenshotUrl}
-                              alt={sub.matchLabel}
-                              className="w-full h-full object-cover"
-                              fallbackTitle={
-                                isAr ? 'صورة نتيجة المباراة' : 'Match Result Screenshot'
+                            <select
+                              aria-label={
+                                isAr
+                                  ? `نوع الجولة لمباراة ${m.matchNumber}`
+                                  : `Match ${m.matchNumber} leg type`
                               }
-                            />
+                              value={m.leg || 'مباراة واحدة'}
+                              onChange={(e) =>
+                                onUpdateMatchSchedule(
+                                  managedTournament.id,
+                                  m.id,
+                                  rawSchedule,
+                                  e.target.value as BracketMatch['leg']
+                                )
+                              }
+                              className="min-h-[30px] bg-[#0E1222] border border-white/10 rounded-lg px-2 text-[11px] text-slate-200"
+                            >
+                              <option value="ذهاب">{translateLeg('ذهاب', lang)}</option>
+                              <option value="عودة">{translateLeg('عودة', lang)}</option>
+                              <option value="مباراة واحدة">
+                                {translateLeg('مباراة واحدة', lang)}
+                              </option>
+                            </select>
                           </div>
 
-                          {sub.note && <p className="text-xs text-slate-300">{sub.note}</p>}
+                          {/* Date (Day / Month / Year) + Hour/Minute Picker */}
+                          <div className="grid grid-cols-2 gap-2">
+                            <div>
+                              <label className="block text-[10px] text-slate-400 mb-1">
+                                {isAr ? 'اليوم والشهر والسنة' : 'Date (Year-Month-Day)'}
+                              </label>
+                              <input
+                                type="date"
+                                dir="ltr"
+                                value={dtDraft.date}
+                                onChange={(e) => {
+                                  const nextDate = e.target.value;
+                                  const nextTime = dtDraft.time24 || '20:00';
+                                  setScheduleDateTimeDrafts((prev) => ({
+                                    ...prev,
+                                    [m.id]: { date: nextDate, time24: nextTime },
+                                  }));
+                                }}
+                                className="w-full min-h-[36px] bg-[#0E1222] border border-white/10 rounded-lg px-2 text-xs text-white font-mono-num [color-scheme:dark] focus:outline-none focus:border-[#D4FF00]"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] text-slate-400 mb-1">
+                                {isAr ? 'الساعة والدقيقة' : 'Hour & Minute'}
+                              </label>
+                              <input
+                                type="time"
+                                dir="ltr"
+                                value={dtDraft.time24}
+                                onChange={(e) => {
+                                  const nextTime = e.target.value;
+                                  const nextDate = dtDraft.date || getTodayIsoLocal();
+                                  setScheduleDateTimeDrafts((prev) => ({
+                                    ...prev,
+                                    [m.id]: { date: nextDate, time24: nextTime },
+                                  }));
+                                }}
+                                className="w-full min-h-[36px] bg-[#0E1222] border border-white/10 rounded-lg px-2 text-xs text-white font-mono-num [color-scheme:dark] focus:outline-none focus:border-[#D4FF00]"
+                              />
+                            </div>
+                          </div>
 
-                          {sub.status === 'pending' && (
-                            <div className="flex flex-wrap items-center gap-2.5 pt-1">
-                              <button
-                                type="button"
-                                onClick={() => onReviewSubmission(sub.id, 'approved')}
-                                className="flex-1 min-h-[44px] px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-[#070811] font-bold text-xs flex items-center justify-center gap-1.5 transition-colors"
-                              >
-                                <Check className="w-4 h-4" />
-                                <span>
-                                  {isAr
-                                    ? `اعتماد النتيجة وتأهيل (${sub.claimedWinnerName})`
-                                    : `Approve & Advance (${sub.claimedWinnerName})`}
-                                </span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => onReviewSubmission(sub.id, 'rejected')}
-                                className="min-h-[44px] px-4 rounded-xl border border-rose-500/40 text-rose-300 hover:bg-rose-500/10 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
-                              >
-                                <X className="w-4 h-4" />
-                                <span>{isAr ? 'رفض' : 'Reject'}</span>
-                              </button>
+                          {computedDtPreview && (
+                            <div className="text-[10px] text-[#D4FF00] bg-[#0E1222] border border-[#D4FF00]/25 rounded-md px-2.5 py-1 flex items-center justify-between gap-2">
+                              <span>{isAr ? 'الموعد المحدد:' : 'Selected:'}</span>
+                              <span className="font-bold">{computedDtPreview}</span>
                             </div>
                           )}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </section>
 
-                <section className="lg:col-span-5 bg-[#0E1222] border border-white/[0.08] rounded-2xl p-6 space-y-4">
-                  <h2 className="text-lg font-bold text-white flex items-center gap-2">
-                    <Award className="w-5 h-5 text-emerald-400" />
-                    <span>
-                      {isAr ? 'إعلان الفائز الرسمي للبطولة' : 'Declare Official Champion'}
-                    </span>
-                  </h2>
-                  <div className="space-y-3">
-                    <select
-                      value={winnerTournamentId}
-                      onChange={(e) => setWinnerTournamentId(e.target.value)}
-                      className="w-full min-h-[44px] bg-[#070811] border border-white/10 rounded-xl px-3 text-xs text-white"
-                    >
-                      {tournaments.map((t) => (
-                        <option key={t.id} value={t.id}>
-                          {t.title}
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      type="text"
-                      value={winnerNameInput}
-                      onChange={(e) => setWinnerNameInput(e.target.value)}
-                      placeholder={
-                        isAr
-                          ? 'اسم الفريق أو اللاعب المتوج بالكأس'
-                          : 'Champion team or player name'
-                      }
-                      className="w-full min-h-[44px] bg-[#070811] border border-white/10 rounded-xl px-3.5 text-sm text-white placeholder:text-slate-500"
-                    />
-                    <button
-                      type="button"
-                      disabled={declaring || !winnerNameInput.trim()}
-                      onClick={handleDeclare}
-                      className="w-full min-h-[46px] rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:bg-slate-700 text-[#070811] font-bold text-sm transition-colors"
-                    >
-                      {declaring
-                        ? isAr
-                          ? 'جاري التتويج...'
-                          : 'Declaring Champion...'
-                        : isAr
-                        ? 'اعتماد وإعلان البطل'
-                        : 'Confirm & Crown Champion'}
-                    </button>
-                  </div>
-                </section>
-              </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={
+                                savingScheduleId === m.id ||
+                                (!dtDraft.date && !draftSchedule.trim())
+                              }
+                              onClick={async () => {
+                                let finalSchedule = draftSchedule.trim();
+                                let scheduleMeta:
+                                  | {
+                                      scheduledDate?: string;
+                                      scheduledTime?: string;
+                                      scheduledPeriod?: BracketMatch['scheduledPeriod'];
+                                      scheduledDay?: string;
+                                      scheduledAtMs?: number;
+                                    }
+                                  | undefined;
+
+                                if (dtDraft.date) {
+                                  const tParts = (dtDraft.time24 || '20:00')
+                                    .split(':')
+                                    .map(Number);
+                                  const hh = Number.isFinite(tParts[0]) ? tParts[0] : 20;
+                                  const mm = Number.isFinite(tParts[1]) ? tParts[1] : 0;
+                                  const { time12, period } = from24HourToPeriod(hh, mm);
+                                  const dayName = getDayNameFromDate(dtDraft.date, 'ar');
+                                  const time24Normalized = `${String(hh).padStart(2, '0')}:${String(
+                                    mm
+                                  ).padStart(2, '0')}`;
+                                  const parsedEpoch = new Date(
+                                    `${dtDraft.date}T${time24Normalized}:00`
+                                  ).getTime();
+                                  finalSchedule = formatMatchScheduleDisplay({
+                                    date: dtDraft.date,
+                                    time: time12,
+                                    period,
+                                    dayName,
+                                  });
+                                  scheduleMeta = {
+                                    scheduledDate: dtDraft.date,
+                                    scheduledTime: time12,
+                                    scheduledPeriod: period,
+                                    scheduledDay: dayName,
+                                    ...(Number.isFinite(parsedEpoch)
+                                      ? { scheduledAtMs: parsedEpoch }
+                                      : {}),
+                                  };
+                                  setScheduleDrafts((prev) => ({
+                                    ...prev,
+                                    [m.id]: finalSchedule,
+                                  }));
+                                }
+
+                                setSavingScheduleId(m.id);
+                                try {
+                                  const res = await onUpdateMatchSchedule(
+                                    managedTournament.id,
+                                    m.id,
+                                    finalSchedule,
+                                    m.leg,
+                                    scheduleMeta
+                                  );
+                                  if (res?.mailtoLinks?.length) {
+                                    setMatchMailtoLinks((prev) => ({
+                                      ...prev,
+                                      [m.id]: res.mailtoLinks!,
+                                    }));
+                                  }
+                                  if (
+                                    !emailServiceConfigured &&
+                                    finalSchedule &&
+                                    res?.emailTargets?.length &&
+                                    onSendViaGmailOAuth
+                                  ) {
+                                    setPendingGmailConfirm({
+                                      matchLabel: `${managedTournament.title} — #${m.matchNumber}`,
+                                      scheduledAt: finalSchedule,
+                                      targets: res.emailTargets,
+                                    });
+                                  }
+                                } finally {
+                                  setSavingScheduleId(null);
+                                }
+                              }}
+                              className="flex-1 min-h-[36px] px-3 rounded-lg bg-[#D4FF00] hover:bg-[#E2FF4D] disabled:bg-slate-700 disabled:text-slate-400 text-[#070811] text-[11px] font-bold whitespace-nowrap"
+                            >
+                              {savingScheduleId === m.id
+                                ? isAr
+                                  ? 'جاري الحفظ...'
+                                  : 'Saving...'
+                                : hasDateTimeSelection || dtDraft.date
+                                ? isAr
+                                  ? 'حفظ الموعد'
+                                  : 'Save Schedule'
+                                : isAr
+                                ? 'حفظ الموعد'
+                                : 'Save Time'}
+                            </button>
+
+                            {!isUnscheduled && (
+                              <button
+                                type="button"
+                                disabled={savingScheduleId === m.id}
+                                onClick={async () => {
+                                  setSavingScheduleId(m.id);
+                                  try {
+                                    setScheduleDrafts((prev) => ({ ...prev, [m.id]: '' }));
+                                    setScheduleDateTimeDrafts((prev) => ({
+                                      ...prev,
+                                      [m.id]: { date: '', time24: '' },
+                                    }));
+                                    await onUpdateMatchSchedule(
+                                      managedTournament.id,
+                                      m.id,
+                                      ''
+                                    );
+                                  } finally {
+                                    setSavingScheduleId(null);
+                                  }
+                                }}
+                                className="min-h-[36px] px-2.5 rounded-lg border border-white/10 hover:border-[#D4FF00]/40 text-[11px] text-slate-300 hover:text-[#22D3EE] whitespace-nowrap"
+                              >
+                                {isAr ? 'لم يتحدد' : 'Reset TBD'}
+                              </button>
+                            )}
+
+                            {(m.participantA || m.participantB) && (
+                              <button
+                                type="button"
+                                disabled={notifyingMatchId === m.id}
+                                onClick={async () => {
+                                  setNotifyingMatchId(m.id);
+                                  try {
+                                    const res = await onNotifyMatch(
+                                      managedTournament.id,
+                                      m.id
+                                    );
+                                    if (res.mailtoLinks?.length) {
+                                      setMatchMailtoLinks((prev) => ({
+                                        ...prev,
+                                        [m.id]: res.mailtoLinks!,
+                                      }));
+                                    }
+                                    if (
+                                      !emailServiceConfigured &&
+                                      res.emailTargets?.length &&
+                                      onSendViaGmailOAuth
+                                    ) {
+                                      setPendingGmailConfirm({
+                                        matchLabel: `${managedTournament.title} — #${m.matchNumber}`,
+                                        scheduledAt:
+                                          draftSchedule.trim() ||
+                                          m.scheduledAt ||
+                                          (isAr ? 'لم يتحدد' : 'TBD'),
+                                        targets: res.emailTargets,
+                                      });
+                                    }
+                                  } finally {
+                                    setNotifyingMatchId(null);
+                                  }
+                                }}
+                                className="min-h-[36px] px-2.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/40 text-sky-300 text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap"
+                              >
+                                <Mail className="w-3.5 h-3.5" />
+                                <span>
+                                  {notifyingMatchId === m.id
+                                    ? isAr
+                                      ? 'جاري التحضير...'
+                                      : 'Preparing...'
+                                    : isAr
+                                    ? 'إرسال عبر Gmail'
+                                    : 'Send via Gmail'}
+                                </span>
+                              </button>
+                            )}
+                          </div>
+
+                          {matchMailtoLinks[m.id]?.length ? (
+                            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                              <span className="text-[10px] text-slate-400">
+                                {isAr ? 'إرسال يدوي عبر بريدك:' : 'Manual mailto links:'}
+                              </span>
+                              {matchMailtoLinks[m.id].map((link) => (
+                                <a
+                                  key={link.email}
+                                  href={link.url}
+                                  className="px-2 py-1 rounded bg-[#0E1222] border border-white/15 hover:border-[#D4FF00] text-[10px] text-[#22D3EE]"
+                                >
+                                  {isAr ? `إيميل ${link.name}` : `Email ${link.name}`}
+                                </a>
+                              ))}
+                            </div>
+                          ) : null}
+                        </div>
+                      </div>
+                    );
+                  };
+
+                  if (activeRoundIndex === 0) {
+                    const effectiveGroupFilter =
+                      adminGroupFilter === 'all' || managedActiveGroups.includes(adminGroupFilter)
+                        ? adminGroupFilter
+                        : managedActiveGroups[0] || 'all';
+                    const groupsToRender =
+                      effectiveGroupFilter === 'all'
+                        ? managedActiveGroups
+                        : [effectiveGroupFilter];
+
+                    return (
+                      <div className="space-y-4 pt-3 border-t border-white/[0.08]">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="text-xs font-semibold text-slate-200">
+                            {isAr
+                              ? 'اختر المجموعة لإدارة ماتشاتها بسهولة (يتأهل الأول والثاني تلقائياً عند انتهاء المجموعة):'
+                              : 'Select a group to manage its matches easily (Top 2 auto-qualify when complete):'}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setAdminGroupLegFilter('all')}
+                              className={`min-h-[30px] px-2.5 rounded-lg border text-[11px] font-bold transition-colors ${
+                                adminGroupLegFilter === 'all'
+                                  ? 'bg-[#22D3EE]/20 border-[#22D3EE] text-[#22D3EE]'
+                                  : 'bg-[#070811] border-white/10 text-slate-300'
+                              }`}
+                            >
+                              {isAr ? 'الكل (ذهاب + إياب)' : 'All Legs'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setAdminGroupLegFilter('ذهاب')}
+                              className={`min-h-[30px] px-2.5 rounded-lg border text-[11px] font-bold transition-colors ${
+                                adminGroupLegFilter === 'ذهاب'
+                                  ? 'bg-[#D4FF00]/20 border-[#D4FF00] text-[#D4FF00]'
+                                  : 'bg-[#070811] border-white/10 text-slate-300'
+                              }`}
+                            >
+                              {isAr ? 'الذهاب فقط' : '1st Leg'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setAdminGroupLegFilter('عودة')}
+                              className={`min-h-[30px] px-2.5 rounded-lg border text-[11px] font-bold transition-colors ${
+                                adminGroupLegFilter === 'عودة'
+                                  ? 'bg-[#22D3EE]/20 border-[#22D3EE] text-[#22D3EE]'
+                                  : 'bg-[#070811] border-white/10 text-slate-300'
+                              }`}
+                            >
+                              {isAr ? 'الإياب فقط' : '2nd Leg'}
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Interactive Per-Group Selector Tabs with Live Completion Progress */}
+                        <div className="flex items-center gap-2 overflow-x-auto pb-1 bracket-scroll">
+                          {managedActiveGroups.map((gn) => {
+                            const gMatches = activeRound.matches.filter(
+                              (m) => m.groupName === gn && m.participantA && m.participantB
+                            );
+                            const gDone = gMatches.filter((m) => m.status === 'completed').length;
+                            const isComplete = gMatches.length > 0 && gDone === gMatches.length;
+                            const isSelected = effectiveGroupFilter === gn;
+
+                            return (
+                              <button
+                                key={gn}
+                                type="button"
+                                onClick={() => setAdminGroupFilter(gn)}
+                                className={`min-h-[42px] px-3.5 py-1.5 rounded-xl border text-xs font-extrabold whitespace-nowrap shrink-0 flex items-center gap-2 transition-colors ${
+                                  isSelected
+                                    ? 'bg-[#D4FF00] border-[#D4FF00] text-[#070811]'
+                                    : isComplete
+                                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:border-emerald-400'
+                                    : 'bg-[#070811] border-white/15 text-slate-200 hover:border-[#22D3EE]/55'
+                                }`}
+                              >
+                                <span>{translateGroupName(gn, lang)}</span>
+                                <span
+                                  className={`font-mono-num text-[10px] px-1.5 py-0.5 rounded ${
+                                    isSelected
+                                      ? 'bg-[#070811]/15 text-[#070811]'
+                                      : isComplete
+                                      ? 'bg-emerald-500/20 text-emerald-200'
+                                      : 'bg-white/[0.06] text-slate-300'
+                                  }`}
+                                >
+                                  {isComplete ? `${gDone}/${gMatches.length} ✓` : `${gDone}/${gMatches.length}`}
+                                </span>
+                              </button>
+                            );
+                          })}
+
+                          <button
+                            type="button"
+                            onClick={() => setAdminGroupFilter('all')}
+                            className={`min-h-[42px] px-3.5 py-1.5 rounded-xl border text-xs font-bold whitespace-nowrap shrink-0 transition-colors ${
+                              effectiveGroupFilter === 'all'
+                                ? 'bg-[#22D3EE] border-[#22D3EE] text-[#070811]'
+                                : 'bg-[#070811] border-white/15 text-slate-300 hover:border-white/30'
+                            }`}
+                          >
+                            {isAr
+                              ? `عرض الكل (${managedActiveGroups.length})`
+                              : `Show All (${managedActiveGroups.length})`}
+                          </button>
+                        </div>
+
+                        {/* Batch Schedule Bar for Group Stage (Selected Group or All Groups) */}
+                        {onUpdateRoundSchedule && activeRound.matches.length > 0 && (
+                          <div className="rounded-xl border border-white/10 bg-[#070811] p-3.5 space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-xs font-bold text-[#D4FF00] flex items-center gap-1.5">
+                                <Calendar className="w-3.5 h-3.5 shrink-0" />
+                                <span>
+                                  {effectiveGroupFilter === 'all'
+                                    ? isAr
+                                      ? 'تحديد موعد جماعي لمباريات جميع المجموعات'
+                                      : 'Batch Schedule All Group Matches'
+                                    : isAr
+                                    ? `تحديد موعد جماعي لمباريات ${translateGroupName(effectiveGroupFilter, lang)}`
+                                    : `Batch Schedule ${translateGroupName(effectiveGroupFilter, lang)}`}
+                                </span>
+                              </span>
+                              <label className="flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer select-none">
+                                <input
+                                  type="checkbox"
+                                  checked={batchScheduleOnlyEmpty}
+                                  onChange={(e) => setBatchScheduleOnlyEmpty(e.target.checked)}
+                                  className="w-3.5 h-3.5 accent-[#D4FF00] rounded"
+                                />
+                                <span>
+                                  {isAr ? 'غير المجدولة فقط' : 'Unscheduled only'}
+                                </span>
+                              </label>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[1fr_1fr_auto_auto] gap-2 items-end">
+                              <div>
+                                <label className="block text-[10px] text-slate-400 mb-1">
+                                  {isAr ? 'التاريخ' : 'Date'}
+                                </label>
+                                <input
+                                  type="date"
+                                  dir="ltr"
+                                  value={batchScheduleDate}
+                                  onChange={(e) => setBatchScheduleDate(e.target.value)}
+                                  className="w-full min-h-[36px] bg-[#0E1222] border border-white/10 rounded-lg px-2.5 text-xs text-white font-mono-num [color-scheme:dark]"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] text-slate-400 mb-1">
+                                  {isAr ? 'الساعة' : 'Time'}
+                                </label>
+                                <input
+                                  type="time"
+                                  dir="ltr"
+                                  value={batchScheduleTime24}
+                                  onChange={(e) => setBatchScheduleTime24(e.target.value)}
+                                  className="w-full min-h-[36px] bg-[#0E1222] border border-white/10 rounded-lg px-2.5 text-xs text-white font-mono-num [color-scheme:dark]"
+                                />
+                              </div>
+                              <select
+                                aria-label={isAr ? 'نطاق الذهاب والإياب' : 'Leg scope'}
+                                value={batchScheduleLeg}
+                                onChange={(e) =>
+                                  setBatchScheduleLeg(e.target.value as 'all' | 'ذهاب' | 'عودة')
+                                }
+                                className="min-h-[36px] bg-[#0E1222] border border-white/10 rounded-lg px-2.5 text-xs text-white"
+                              >
+                                <option value="all">{isAr ? 'ذهاب + إياب' : 'Both Legs'}</option>
+                                <option value="ذهاب">{isAr ? 'الذهاب فقط' : '1st Leg Only'}</option>
+                                <option value="عودة">{isAr ? 'الإياب فقط' : '2nd Leg Only'}</option>
+                              </select>
+                              <button
+                                type="button"
+                                disabled={savingBatchSchedule || !batchScheduleDate}
+                                onClick={async () => {
+                                  const tParts = (batchScheduleTime24 || '20:00')
+                                    .split(':')
+                                    .map(Number);
+                                  const hh = Number.isFinite(tParts[0]) ? tParts[0] : 20;
+                                  const mm = Number.isFinite(tParts[1]) ? tParts[1] : 0;
+                                  const { time12, period } = from24HourToPeriod(hh, mm);
+                                  const dayName = getDayNameFromDate(batchScheduleDate, 'ar');
+                                  const time24Norm = `${String(hh).padStart(2, '0')}:${String(
+                                    mm
+                                  ).padStart(2, '0')}`;
+                                  const parsedEpoch = new Date(
+                                    `${batchScheduleDate}T${time24Norm}:00`
+                                  ).getTime();
+                                  const finalSchedule = formatMatchScheduleDisplay({
+                                    date: batchScheduleDate,
+                                    time: time12,
+                                    period,
+                                    dayName,
+                                  });
+                                  setSavingBatchSchedule(true);
+                                  try {
+                                    const res = await onUpdateRoundSchedule(
+                                      managedTournament.id,
+                                      activeRound.roundIndex,
+                                      {
+                                        scheduledAt: finalSchedule,
+                                        scheduledDate: batchScheduleDate,
+                                        scheduledTime: time12,
+                                        scheduledPeriod: period,
+                                        scheduledDay: dayName,
+                                        ...(Number.isFinite(parsedEpoch)
+                                          ? { scheduledAtMs: parsedEpoch }
+                                          : {}),
+                                        groupName: effectiveGroupFilter,
+                                        leg: batchScheduleLeg,
+                                        onlyUnscheduled: batchScheduleOnlyEmpty,
+                                      }
+                                    );
+                                    if (
+                                      !emailServiceConfigured &&
+                                      res?.emailTargets?.length &&
+                                      onSendViaGmailOAuth
+                                    ) {
+                                      setPendingGmailConfirm({
+                                        matchLabel: `${managedTournament.title} — ${translateRoundName(activeRound.nameAr, lang)}`,
+                                        scheduledAt: finalSchedule,
+                                        targets: res.emailTargets,
+                                      });
+                                    }
+                                  } finally {
+                                    setSavingBatchSchedule(false);
+                                  }
+                                }}
+                                className="min-h-[36px] px-4 rounded-lg bg-[#D4FF00] hover:bg-[#E2FF4D] disabled:opacity-45 text-[#070811] text-xs font-extrabold whitespace-nowrap"
+                              >
+                                {savingBatchSchedule
+                                  ? isAr
+                                    ? 'جاري التطبيق...'
+                                    : 'Applying...'
+                                  : isAr
+                                  ? 'تطبيق الموعد'
+                                  : 'Apply Schedule'}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="space-y-5">
+                          {groupsToRender.map((gn) => {
+                            const groupMatches = activeRound.matches.filter(
+                              (m) => m.groupName === gn
+                            );
+                            const filteredGroupMatches =
+                              adminGroupLegFilter === 'all'
+                                ? groupMatches
+                                : groupMatches.filter((m) => m.leg === adminGroupLegFilter);
+                            const populatedMatches = groupMatches.filter(
+                              (m) => m.participantA && m.participantB
+                            );
+                            const completedCount = populatedMatches.filter(
+                              (m) => m.status === 'completed'
+                            ).length;
+                            const groupFinished =
+                              populatedMatches.length > 0 &&
+                              completedCount === populatedMatches.length;
+                            const groupStandingsRows = standingsByGroup[gn] || [];
+                            const leg1Matches = filteredGroupMatches.filter(
+                              (m) => m.leg === 'ذهاب'
+                            );
+                            const leg2Matches = filteredGroupMatches.filter(
+                              (m) => m.leg === 'عودة'
+                            );
+                            const otherMatches = filteredGroupMatches.filter(
+                              (m) => m.leg !== 'ذهاب' && m.leg !== 'عودة'
+                            );
+                            const hasSeparateLegs =
+                              adminGroupLegFilter === 'all' &&
+                              leg1Matches.length > 0 &&
+                              leg2Matches.length > 0;
+                            const currentGroupIdx = managedActiveGroups.indexOf(gn);
+                            const prevGroup =
+                              currentGroupIdx > 0
+                                ? managedActiveGroups[currentGroupIdx - 1]
+                                : null;
+                            const nextGroup =
+                              currentGroupIdx !== -1 &&
+                              currentGroupIdx + 1 < managedActiveGroups.length
+                                ? managedActiveGroups[currentGroupIdx + 1]
+                                : null;
+
+                            return (
+                              <div
+                                key={gn}
+                                className={`rounded-2xl border p-4 space-y-4 ${
+                                  groupFinished
+                                    ? 'bg-emerald-500/[0.04] border-emerald-500/35'
+                                    : 'bg-[#070811]/60 border-white/[0.08]'
+                                }`}
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-white/[0.06]">
+                                  <div className="flex items-center gap-2">
+                                    <span className="text-sm sm:text-base font-extrabold text-[#D4FF00]">
+                                      {translateGroupName(gn, lang)}
+                                    </span>
+                                    <span className="text-[11px] font-mono-num text-slate-300 bg-white/[0.05] px-2 py-0.5 rounded-md">
+                                      {completedCount}/{populatedMatches.length}{' '}
+                                      {isAr ? 'مكتملة' : 'completed'}
+                                    </span>
+                                  </div>
+                                  {groupFinished && (
+                                    <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-500/40 text-emerald-300">
+                                      {isAr
+                                        ? 'اكتملت ✓ — تأهل الأول والثاني مباشرة'
+                                        : 'Completed ✓ — Top 2 Qualified'}
+                                    </span>
+                                  )}
+                                </div>
+
+                                {/* Compact Live Standings Strip Inside This Group */}
+                                {groupStandingsRows.length > 0 && (
+                                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                                    {groupStandingsRows.map((row, rIdx) => {
+                                      const gd = row.goalsFor - row.goalsAgainst;
+                                      const isQualifying = rIdx < 2 && row.played > 0;
+                                      return (
+                                        <div
+                                          key={row.participant.id}
+                                          className={`rounded-xl border px-2.5 py-2 flex items-center justify-between gap-2 text-xs ${
+                                            isQualifying
+                                              ? 'bg-emerald-500/10 border-emerald-500/35'
+                                              : 'bg-[#0E1222] border-white/[0.06]'
+                                          }`}
+                                        >
+                                          <div className="min-w-0 flex items-center gap-1.5">
+                                            <span className="font-mono-num text-[11px] font-extrabold text-[#D4FF00] shrink-0">
+                                              #{rIdx + 1}
+                                            </span>
+                                            <span className="truncate font-bold text-white text-[11px]">
+                                              {row.participant.teamName || row.participant.name}
+                                            </span>
+                                          </div>
+                                          <span className="font-mono-num text-[10px] font-bold text-[#22D3EE] shrink-0">
+                                            {row.points}
+                                            {isAr ? 'ن' : 'p'} ({gd >= 0 ? `+${gd}` : gd})
+                                          </span>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+
+                                {filteredGroupMatches.length === 0 ? (
+                                  <p className="text-xs text-slate-500 py-3 text-center">
+                                    {isAr
+                                      ? 'لا توجد مباريات لهذه المجموعة بعد — اضغط «توليد ماتشات المجموعات» بالأعلى.'
+                                      : 'No matches in this group yet.'}
+                                  </p>
+                                ) : hasSeparateLegs ? (
+                                  <div className="space-y-5">
+                                    {/* Sub-section 1: Home / 1st Leg Matches */}
+                                    <div className="space-y-2.5">
+                                      <div className="flex items-center justify-between gap-2 border-s-2 border-[#D4FF00] ps-2.5">
+                                        <span className="text-xs font-extrabold text-[#D4FF00]">
+                                          {isAr
+                                            ? `1. مباريات الذهاب (${leg1Matches.length} ماتشات)`
+                                            : `1. First Leg Matches (${leg1Matches.length})`}
+                                        </span>
+                                        <span className="text-[11px] font-mono-num text-slate-400">
+                                          {leg1Matches.filter((m) => m.status === 'completed').length}/
+                                          {leg1Matches.length}
+                                        </span>
+                                      </div>
+                                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                        {leg1Matches.map(renderAdminMatchCard)}
+                                      </div>
+                                    </div>
+
+                                    {/* Sub-section 2: Away / 2nd Leg Matches */}
+                                    <div className="space-y-2.5 pt-3 border-t border-white/[0.06]">
+                                      <div className="flex items-center justify-between gap-2 border-s-2 border-[#22D3EE] ps-2.5">
+                                        <span className="text-xs font-extrabold text-[#22D3EE]">
+                                          {isAr
+                                            ? `2. مباريات الإياب (${leg2Matches.length} ماتشات)`
+                                            : `2. Return Leg Matches (${leg2Matches.length})`}
+                                        </span>
+                                        <span className="text-[11px] font-mono-num text-slate-400">
+                                          {leg2Matches.filter((m) => m.status === 'completed').length}/
+                                          {leg2Matches.length}
+                                        </span>
+                                      </div>
+                                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                        {leg2Matches.map(renderAdminMatchCard)}
+                                      </div>
+                                    </div>
+
+                                    {otherMatches.length > 0 && (
+                                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-white/[0.06]">
+                                        {otherMatches.map(renderAdminMatchCard)}
+                                      </div>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                    {filteredGroupMatches.map(renderAdminMatchCard)}
+                                  </div>
+                                )}
+
+                                {/* Quick Group Navigation Footer */}
+                                {effectiveGroupFilter !== 'all' && (prevGroup || nextGroup) && (
+                                  <div className="pt-3 border-t border-white/[0.06] flex items-center justify-between gap-2">
+                                    {prevGroup ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => setAdminGroupFilter(prevGroup)}
+                                        className="min-h-[38px] px-3.5 rounded-xl border border-white/15 bg-[#0E1222] hover:border-[#22D3EE] text-xs font-bold text-slate-200"
+                                      >
+                                        {isAr
+                                          ? `→ السابقة: ${translateGroupName(prevGroup, lang)}`
+                                          : `← Prev: ${translateGroupName(prevGroup, lang)}`}
+                                      </button>
+                                    ) : (
+                                      <span />
+                                    )}
+                                    {nextGroup ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => setAdminGroupFilter(nextGroup)}
+                                        className="min-h-[38px] px-4 rounded-xl bg-[#D4FF00] hover:bg-[#E2FF4D] text-[#070811] text-xs font-extrabold"
+                                      >
+                                        {isAr
+                                          ? `المجموعة التالية: ${translateGroupName(nextGroup, lang)} ←`
+                                          : `Next: ${translateGroupName(nextGroup, lang)} →`}
+                                      </button>
+                                    ) : (
+                                      managedTournament.rounds.length > 1 && (
+                                        <button
+                                          type="button"
+                                          onClick={() => setActiveRoundIndex(1)}
+                                          className="min-h-[38px] px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-[#070811] text-xs font-extrabold"
+                                        >
+                                          {isAr
+                                            ? `انتقل إلى ${translateRoundName(
+                                                managedTournament.rounds[1].nameAr,
+                                                lang
+                                              )} ←`
+                                            : `Go to ${translateRoundName(
+                                                managedTournament.rounds[1].nameAr,
+                                                lang
+                                              )} →`}
+                                        </button>
+                                      )
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  const isSingleLegKnockoutRound =
+                    activeRound.matches.length === 1 ||
+                    activeRound.matches.every((m) => m.isThirdPlace || m.leg === 'مباراة واحدة');
+                  const roundDoneCount = activeRound.matches.filter(
+                    (m) => m.status === 'completed'
+                  ).length;
+                  const nextKnockoutRound =
+                    activeRoundIndex + 1 < managedTournament.rounds.length
+                      ? managedTournament.rounds[activeRoundIndex + 1]
+                      : null;
+
+                  // Group two-legged knockout ties (Leg 1 الذهاب + Leg 2 الإياب) so aggregate progression is crystal clear
+                  const tieGroupsMap = new Map<number, BracketMatch[]>();
+                  if (!isSingleLegKnockoutRound) {
+                    activeRound.matches.forEach((m, idx) => {
+                      const tIdx = typeof m.tieIndex === 'number' ? m.tieIndex : Math.floor(idx / 2);
+                      const arr = tieGroupsMap.get(tIdx) || [];
+                      arr.push(m);
+                      tieGroupsMap.set(tIdx, arr);
+                    });
+                  }
+                  const tieGroups = Array.from(tieGroupsMap.entries()).sort((a, b) => a[0] - b[0]);
+
+                  return (
+                    <div className="space-y-3 pt-3 border-t border-white/[0.08]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs font-semibold text-slate-200">
+                          {isAr
+                            ? `مباريات «${activeRound.nameAr}» (${
+                                isSingleLegKnockoutRound
+                                  ? 'مباراة واحدة فقط'
+                                  : 'كل مواجهة: الماتش الأول ذهاب والثاني إياب — الفائز بالمجموع الأكبر يتأهل'
+                              }):`
+                            : `Matches — "${translateRoundName(activeRound.nameAr, lang)}" (${
+                                isSingleLegKnockoutRound
+                                  ? 'Single Match'
+                                  : '2 Legs (1st Leg + 2nd Leg) — Aggregate Winner Advances'
+                              }):`}
+                        </div>
+
+                        {nextKnockoutRound &&
+                          activeRound.matches.length > 0 &&
+                          roundDoneCount === activeRound.matches.length && (
+                            <button
+                              type="button"
+                              onClick={() => setActiveRoundIndex(activeRoundIndex + 1)}
+                              className="min-h-[36px] px-3.5 rounded-xl bg-[#D4FF00] hover:bg-[#E2FF4D] text-[#070811] text-xs font-extrabold whitespace-nowrap"
+                            >
+                              {isAr
+                                ? `انتقل إلى ${translateRoundName(nextKnockoutRound.nameAr, lang)} ←`
+                                : `Next: ${translateRoundName(nextKnockoutRound.nameAr, lang)} →`}
+                            </button>
+                          )}
+                      </div>
+
+                      {/* Batch Schedule Bar for Knockout Rounds (works even while slots say "بانتظار المتأهل") */}
+                      {onUpdateRoundSchedule && activeRound.matches.length > 0 && (
+                        <div className="rounded-xl border border-[#22D3EE]/30 bg-[#070811] p-3.5 space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-[#22D3EE] flex items-center gap-1.5">
+                              <Calendar className="w-3.5 h-3.5 text-[#D4FF00] shrink-0" />
+                              <span>
+                                {isAr
+                                  ? `تحديد موعد مسبق لكل ماتشات «${activeRound.nameAr}» (تُحفظ المواعيد تلقائياً عند تأهل الفرق)`
+                                  : `Batch Pre-Schedule "${translateRoundName(activeRound.nameAr, lang)}" (preserved when qualifiers advance)`}
+                              </span>
+                            </span>
+                            <label className="flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={batchScheduleOnlyEmpty}
+                                onChange={(e) => setBatchScheduleOnlyEmpty(e.target.checked)}
+                                className="w-3.5 h-3.5 accent-[#D4FF00] rounded"
+                              />
+                              <span>
+                                {isAr ? 'غير المجدولة فقط' : 'Unscheduled only'}
+                              </span>
+                            </label>
+                          </div>
+
+                          <div
+                            className={`grid grid-cols-1 sm:grid-cols-2 ${
+                              isSingleLegKnockoutRound
+                                ? 'lg:grid-cols-[1fr_1fr_auto]'
+                                : 'lg:grid-cols-[1fr_1fr_auto_auto]'
+                            } gap-2 items-end`}
+                          >
+                            <div>
+                              <label className="block text-[10px] text-slate-400 mb-1">
+                                {isAr ? 'التاريخ' : 'Date'}
+                              </label>
+                              <input
+                                type="date"
+                                dir="ltr"
+                                value={batchScheduleDate}
+                                onChange={(e) => setBatchScheduleDate(e.target.value)}
+                                className="w-full min-h-[36px] bg-[#0E1222] border border-white/10 rounded-lg px-2.5 text-xs text-white font-mono-num [color-scheme:dark]"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] text-slate-400 mb-1">
+                                {isAr ? 'الساعة' : 'Time'}
+                              </label>
+                              <input
+                                type="time"
+                                dir="ltr"
+                                value={batchScheduleTime24}
+                                onChange={(e) => setBatchScheduleTime24(e.target.value)}
+                                className="w-full min-h-[36px] bg-[#0E1222] border border-white/10 rounded-lg px-2.5 text-xs text-white font-mono-num [color-scheme:dark]"
+                              />
+                            </div>
+                            {!isSingleLegKnockoutRound && (
+                              <select
+                                aria-label={isAr ? 'اختيار الذهاب أو الإياب' : 'Select leg'}
+                                value={batchScheduleLeg}
+                                onChange={(e) =>
+                                  setBatchScheduleLeg(e.target.value as 'all' | 'ذهاب' | 'عودة')
+                                }
+                                className="min-h-[36px] bg-[#0E1222] border border-white/10 rounded-lg px-2.5 text-xs text-white"
+                              >
+                                <option value="all">{isAr ? 'ذهاب + إياب' : 'Both Legs'}</option>
+                                <option value="ذهاب">{isAr ? 'الذهاب فقط' : '1st Leg Only'}</option>
+                                <option value="عودة">{isAr ? 'الإياب فقط' : '2nd Leg Only'}</option>
+                              </select>
+                            )}
+                            <button
+                              type="button"
+                              disabled={savingBatchSchedule || !batchScheduleDate}
+                              onClick={async () => {
+                                const tParts = (batchScheduleTime24 || '20:00')
+                                  .split(':')
+                                  .map(Number);
+                                const hh = Number.isFinite(tParts[0]) ? tParts[0] : 20;
+                                const mm = Number.isFinite(tParts[1]) ? tParts[1] : 0;
+                                const { time12, period } = from24HourToPeriod(hh, mm);
+                                const dayName = getDayNameFromDate(batchScheduleDate, 'ar');
+                                const time24Norm = `${String(hh).padStart(2, '0')}:${String(
+                                  mm
+                                ).padStart(2, '0')}`;
+                                const parsedEpoch = new Date(
+                                  `${batchScheduleDate}T${time24Norm}:00`
+                                ).getTime();
+                                const finalSchedule = formatMatchScheduleDisplay({
+                                  date: batchScheduleDate,
+                                  time: time12,
+                                  period,
+                                  dayName,
+                                });
+                                setSavingBatchSchedule(true);
+                                try {
+                                  const res = await onUpdateRoundSchedule(
+                                    managedTournament.id,
+                                    activeRound.roundIndex,
+                                    {
+                                      scheduledAt: finalSchedule,
+                                      scheduledDate: batchScheduleDate,
+                                      scheduledTime: time12,
+                                      scheduledPeriod: period,
+                                      scheduledDay: dayName,
+                                      ...(Number.isFinite(parsedEpoch)
+                                        ? { scheduledAtMs: parsedEpoch }
+                                        : {}),
+                                      leg: isSingleLegKnockoutRound ? 'all' : batchScheduleLeg,
+                                      onlyUnscheduled: batchScheduleOnlyEmpty,
+                                    }
+                                  );
+                                  if (
+                                    !emailServiceConfigured &&
+                                    res?.emailTargets?.length &&
+                                    onSendViaGmailOAuth
+                                  ) {
+                                    setPendingGmailConfirm({
+                                      matchLabel: `${managedTournament.title} — ${translateRoundName(activeRound.nameAr, lang)}`,
+                                      scheduledAt: finalSchedule,
+                                      targets: res.emailTargets,
+                                    });
+                                  }
+                                } finally {
+                                  setSavingBatchSchedule(false);
+                                }
+                              }}
+                              className="min-h-[36px] px-4 rounded-lg bg-[#D4FF00] hover:bg-[#E2FF4D] disabled:opacity-45 text-[#070811] text-xs font-extrabold whitespace-nowrap"
+                            >
+                              {savingBatchSchedule
+                                ? isAr
+                                  ? 'جاري التطبيق...'
+                                  : 'Applying...'
+                                : isAr
+                                ? 'تطبيق الموعد على الدور'
+                                : 'Apply to Round'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {isSingleLegKnockoutRound ? (
+                        <div className="grid grid-cols-1 gap-3">
+                          {activeRound.matches.map(renderAdminMatchCard)}
+                        </div>
+                      ) : (
+                        <div className="space-y-4 md:max-h-[760px] md:overflow-y-auto md:pe-1 bracket-scroll">
+                          {tieGroups.map(([tieIdx, pairMatches]) => {
+                            const firstLeg = pairMatches[0];
+                            const teamA = firstLeg?.participantA || null;
+                            const teamB = firstLeg?.participantB || null;
+                            const agg = computeTieAggregate(pairMatches, teamA, teamB);
+                            const nameA = teamA ? teamA.teamName || teamA.name : isAr ? 'بانتظار المتأهل' : 'TBD';
+                            const nameB = teamB ? teamB.teamName || teamB.name : isAr ? 'بانتظار المتأهل' : 'TBD';
+                            const aggWinner =
+                              agg.winner ||
+                              (() => {
+                                const tid = pairMatches.find((pm) => pm.tieWinnerId)?.tieWinnerId;
+                                if (!agg.allCompleted || !tid) return null;
+                                if (teamA && tid === teamA.id) return teamA;
+                                if (teamB && tid === teamB.id) return teamB;
+                                return null;
+                              })();
+
+                            return (
+                              <div
+                                key={tieIdx}
+                                className={`rounded-2xl border p-3.5 space-y-3 ${
+                                  aggWinner
+                                    ? 'bg-emerald-500/[0.04] border-emerald-500/35'
+                                    : 'bg-[#070811]/60 border-white/[0.08]'
+                                }`}
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-white/[0.06]">
+                                  <div className="flex items-center gap-2 text-xs font-bold text-white min-w-0">
+                                    <span className="text-[#D4FF00] font-mono-num shrink-0">
+                                      {isAr ? `مواجهة ${tieIdx + 1}` : `Tie ${tieIdx + 1}`}
+                                    </span>
+                                    <span className="truncate">
+                                      {nameA} × {nameB}
+                                    </span>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono-num shrink-0">
+                                    {teamA && teamB && (
+                                      <span className="text-[#22D3EE] font-bold">
+                                        {isAr ? 'المجموع:' : 'Agg:'} {agg.goalsA} - {agg.goalsB}
+                                      </span>
+                                    )}
+                                    {agg.decidedByPenalties && (
+                                      <span className="px-2 py-0.5 rounded bg-amber-400/20 border border-amber-400/45 text-amber-300 font-bold">
+                                        {agg.penaltiesA !== null && agg.penaltiesB !== null
+                                          ? isAr
+                                            ? `بنلتي: ${agg.penaltiesA} - ${agg.penaltiesB}`
+                                            : `PEN: ${agg.penaltiesA} - ${agg.penaltiesB}`
+                                          : isAr
+                                          ? 'بنلتي'
+                                          : 'PEN'}
+                                      </span>
+                                    )}
+                                    {agg.isTiedAggregate && !aggWinner && (
+                                      <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/45 text-amber-300 font-bold">
+                                        {isAr ? 'تعادل — يحتاج بنلتي' : 'Tied — Needs Pens'}
+                                      </span>
+                                    )}
+                                    {aggWinner && (
+                                      <span className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 font-bold">
+                                        {isAr
+                                          ? `تأهل: ${aggWinner.teamName || aggWinner.name}`
+                                          : `Adv: ${aggWinner.teamName || aggWinner.name}`}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+
+                                <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                                  {pairMatches.map(renderAdminMatchCard)}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+              </section>
+
+              {/* Declare Official Champion */}
+              <section className="bg-[#0E1222] border border-white/[0.08] rounded-2xl p-6 space-y-4">
+                <h2 className="text-lg font-bold text-white flex items-center gap-2">
+                  <Award className="w-5 h-5 text-emerald-400" />
+                  <span>
+                    {isAr ? 'إعلان الفائز الرسمي للبطولة' : 'Declare Official Champion'}
+                  </span>
+                </h2>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-center">
+                  <select
+                    value={winnerTournamentId}
+                    onChange={(e) => setWinnerTournamentId(e.target.value)}
+                    className="w-full min-h-[44px] bg-[#070811] border border-white/10 rounded-xl px-3 text-xs text-white"
+                  >
+                    {tournaments.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.title}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    value={winnerNameInput}
+                    onChange={(e) => setWinnerNameInput(e.target.value)}
+                    placeholder={
+                      isAr
+                        ? 'اسم الفريق أو اللاعب المتوج بالكأس'
+                        : 'Champion team or player name'
+                    }
+                    className="w-full min-h-[44px] bg-[#070811] border border-white/10 rounded-xl px-3.5 text-sm text-white placeholder:text-slate-500"
+                  />
+                  <button
+                    type="button"
+                    disabled={declaring || !winnerNameInput.trim()}
+                    onClick={handleDeclare}
+                    className="w-full min-h-[46px] rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:bg-slate-700 text-[#070811] font-bold text-sm transition-colors"
+                  >
+                    {declaring
+                      ? isAr
+                        ? 'جاري التتويج...'
+                        : 'Declaring Champion...'
+                      : isAr
+                      ? 'اعتماد وإعلان البطل'
+                      : 'Confirm & Crown Champion'}
+                  </button>
+                </div>
+              </section>
             </>
           )}
         </div>
@@ -3192,6 +6726,7 @@ export function AdminDashboardView({
           selectedTournamentId={managedTournamentId}
           onSelectTournament={setManagedTournamentId}
           onCheckInPlayer={onCheckInPlayer}
+          onUpdateParticipantFeeStatus={onUpdateParticipantFeeStatus}
         />
       )}
 
@@ -3427,13 +6962,25 @@ export function AdminDashboardView({
         );
       })()}
 
-      {pendingGmailConfirm && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
-          role="dialog"
-          aria-modal="true"
-        >
-          <div className="w-full max-w-lg rounded-2xl bg-[#0E1222] border border-[#D4FF00]/35 shadow-2xl overflow-hidden">
+      <AnimatePresence>
+        {pendingGmailConfirm && (
+          <motion.div
+            key="gmail-confirm-backdrop"
+            initial={prefersReduced ? false : { opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={prefersReduced ? undefined : { opacity: 0 }}
+            transition={{ duration: 0.16 }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+            role="dialog"
+            aria-modal="true"
+          >
+            <motion.div
+              initial={prefersReduced ? false : { opacity: 0, scale: 0.94, y: 12 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={prefersReduced ? undefined : { opacity: 0, scale: 0.95, y: 10 }}
+              transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+              className="w-full max-w-lg rounded-2xl bg-[#0E1222] border border-[#D4FF00]/35 shadow-2xl overflow-hidden"
+            >
             <div className="flex items-center justify-between px-5 py-4 border-b border-white/[0.08] bg-[#070811]">
               <div className="flex items-center gap-2.5">
                 <div className="w-9 h-9 rounded-xl bg-[#D4FF00]/15 border border-[#D4FF00]/30 flex items-center justify-center">
@@ -3556,9 +7103,43 @@ export function AdminDashboardView({
                 </span>
               </button>
             </div>
-          </div>
-        </div>
-      )}
+          </motion.div>
+        </motion.div>
+        )}
+      </AnimatePresence>
+
+      <ReceiptPreviewModal
+        participant={managedTournament ? previewReceiptParticipant : null}
+        entryFee={managedTournament?.entryFee}
+        modeTag={managedTournament?.modeTag}
+        onClose={() => setPreviewReceiptParticipant(null)}
+        onApprove={
+          onUpdateParticipantFeeStatus && managedTournament && previewReceiptParticipant
+            ? async () => {
+                await onUpdateParticipantFeeStatus(
+                  managedTournament.id,
+                  previewReceiptParticipant.id,
+                  { feeStatus: 'paid' }
+                );
+              }
+            : undefined
+        }
+        onReject={
+          onUpdateParticipantFeeStatus && managedTournament && previewReceiptParticipant
+            ? async (reason) => {
+                await onUpdateParticipantFeeStatus(
+                  managedTournament.id,
+                  previewReceiptParticipant.id,
+                  {
+                    feeStatus: 'pending',
+                    rejectProof: true,
+                    rejectionReason: reason,
+                  }
+                );
+              }
+            : undefined
+        }
+      />
     </div>
   );
 }

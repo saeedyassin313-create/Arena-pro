@@ -1,12 +1,22 @@
 import { useState } from 'react';
-import { signInWithPopup, signOut, type User } from 'firebase/auth';
+import { signOut, type User } from 'firebase/auth';
 import { LogIn, LogOut } from 'lucide-react';
-import { auth, googleProvider } from '../firebase.ts';
+import { auth, signInWithGoogleSmart } from '../firebase.ts';
 import { useLanguage } from '../i18n/LanguageContext.tsx';
+
+export interface CachedAuthUserHint {
+  uid: string;
+  displayName?: string;
+  email?: string;
+  photoURL?: string;
+}
 
 interface AuthButtonProps {
   user: User | null;
   authReady: boolean;
+  cachedUser?: CachedAuthUserHint | null;
+  profileDisplayName?: string;
+  showSignOutButton?: boolean;
   onAuthError?: (message: string) => void;
   onSignedIn?: (user: User) => void;
   onSignedOut?: () => void;
@@ -15,6 +25,9 @@ interface AuthButtonProps {
 export function AuthButton({
   user,
   authReady,
+  cachedUser = null,
+  profileDisplayName,
+  showSignOutButton = true,
   onAuthError,
   onSignedIn,
   onSignedOut,
@@ -25,11 +38,18 @@ export function AuthButton({
   const handleSignIn = async () => {
     setBusy(true);
     try {
-      const cred = await signInWithPopup(auth, googleProvider);
-      onSignedIn?.(cred.user);
+      const result = await signInWithGoogleSmart();
+      if (result.status === 'signed_in') {
+        onSignedIn?.(result.credential.user);
+      }
     } catch (err) {
+      const code = (err as { code?: string })?.code || '';
       const msg =
-        err instanceof Error && err.message.includes('popup-closed-by-user')
+        code === 'auth/in-app-browser' || code === 'auth/operation-not-supported-in-this-environment'
+          ? isAr
+            ? 'المتصفح الداخلي يمنع دخول Google. افتح الرابط في Chrome أو Safari من القائمة.'
+            : 'In-app browser blocks Google login. Please open this page in Chrome or Safari.'
+          : err instanceof Error && err.message.includes('popup-closed-by-user')
           ? isAr
             ? 'تم إغلاق نافذة تسجيل الدخول قبل الإكمال.'
             : 'Sign-in window was closed before completing.'
@@ -54,42 +74,55 @@ export function AuthButton({
     }
   };
 
-  if (!authReady) {
+  const activeUser = user || cachedUser;
+
+  if (!authReady && !activeUser) {
     return (
-      <div className="h-10 w-28 rounded-xl bg-white/5 border border-white/10 animate-pulse shrink-0" />
+      <div className="h-9 w-24 rounded-xl bg-white/5 border border-white/10 animate-pulse shrink-0" />
     );
   }
 
-  if (user) {
+  if (activeUser) {
+    const cleanProfileName =
+      profileDisplayName &&
+      profileDisplayName !== 'لاعب ضيف' &&
+      profileDisplayName !== 'Player Guest'
+        ? profileDisplayName
+        : '';
+    const displayLabel =
+      cleanProfileName || activeUser.displayName || activeUser.email || (isAr ? 'لاعب' : 'Player');
+
     return (
-      <div className="flex items-center gap-2 shrink-0">
-        <div className="hidden sm:flex items-center gap-2 min-w-0 max-w-[160px]">
-          {user.photoURL ? (
+      <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 max-w-[115px] sm:max-w-[185px] bg-[#0E1222]/90 border border-white/10 rounded-xl px-2 py-1">
+          {activeUser.photoURL ? (
             <img
-              src={user.photoURL}
-              alt={user.displayName || (isAr ? 'صورة المستخدم' : 'User avatar')}
+              src={activeUser.photoURL}
+              alt={displayLabel}
               referrerPolicy="no-referrer"
-              className="w-7 h-7 rounded-full object-cover border border-white/20 shrink-0"
+              className="w-6 h-6 sm:w-7 sm:h-7 rounded-full object-cover border border-[#D4FF00]/40 shrink-0"
             />
           ) : (
-            <div className="w-7 h-7 rounded-full bg-[#7C3AED]/25 border border-[#F02E97]/50 text-[#D4FF00] text-xs font-bold flex items-center justify-center shrink-0">
-              {(user.displayName || (isAr ? 'م' : 'U')).charAt(0)}
+            <div className="w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-[#7C3AED]/25 border border-[#F02E97]/50 text-[#D4FF00] text-[11px] font-bold flex items-center justify-center shrink-0">
+              {displayLabel.charAt(0)}
             </div>
           )}
-          <span className="text-xs font-medium text-slate-200 truncate">
-            {user.displayName || user.email}
+          <span className="text-[11px] sm:text-xs font-bold text-white truncate">
+            {displayLabel}
           </span>
         </div>
 
-        <button
-          type="button"
-          disabled={busy}
-          onClick={handleSignOut}
-          className="min-h-[38px] sm:min-h-[40px] px-2.5 sm:px-3 py-1.5 rounded-xl border border-white/15 hover:border-[#F02E97]/60 bg-[#0E1222] text-xs font-semibold text-slate-200 hover:text-pink-200 flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
-        >
-          <LogOut className="w-3.5 h-3.5" />
-          <span>{isAr ? 'خروج' : 'Sign Out'}</span>
-        </button>
+        {showSignOutButton && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={handleSignOut}
+            className="min-h-[38px] sm:min-h-[40px] px-2.5 sm:px-3 py-1.5 rounded-xl border border-white/15 hover:border-[#F02E97]/60 bg-[#0E1222] text-xs font-semibold text-slate-200 hover:text-pink-200 flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span>{isAr ? 'خروج' : 'Sign Out'}</span>
+          </button>
+        )}
       </div>
     );
   }

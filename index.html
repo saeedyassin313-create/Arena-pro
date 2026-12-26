@@ -1,8 +1,8 @@
 <!doctype html>
-<html lang="ar" dir="rtl">
+<html lang="ar" dir="rtl" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>أرينا برو — منصة بطولات الألعاب</title>
     <meta name="description" content="منصة أرينا برو لتنظيم بطولات الألعاب 1v1 و 2v2 و 4v4، جداول المواجهات الآلية، المجموعات العشوائية، وتحكم الليدر." />
     <meta property="og:title" content="أرينا برو — منصة بطولات الألعاب" />
@@ -17,12 +17,8 @@
     />
     <script>
       (function () {
-        try {
-          var t = localStorage.getItem('arena_theme');
-          document.documentElement.dataset.theme = t === 'dark' ? 'dark' : 'light';
-        } catch (e) {
-          document.documentElement.dataset.theme = 'light';
-        }
+        document.documentElement.dataset.theme = 'dark';
+        document.documentElement.style.colorScheme = 'dark';
       })();
     </script>
   </head>

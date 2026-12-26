@@ -24,7 +24,10 @@ const GROUP_EN_MAP: Record<string, string> = {
   'المجموعة ن': 'Group N',
   'المجموعة س': 'Group O',
   'المجموعة ع': 'Group P',
-  'المواجهات المباشرة': 'Direct Knockout',
+  'المواجهات المباشرة': 'Direct Matches',
+  'الماتشات المباشرة': 'Direct Matches',
+  'المركز الثالث والرابع': '3rd & 4th Place',
+  'النهائي': 'Final',
 };
 
 const ROUND_EN_MAP: Record<string, string> = {
@@ -35,8 +38,11 @@ const ROUND_EN_MAP: Record<string, string> = {
   'دور الـ 64': 'Round of 64',
   'دور الـ 32': 'Round of 32',
   'دور الـ 16': 'Round of 16',
+  'دور الـ 8': 'Quarterfinals (Top 8)',
   'ربع النهائي': 'Quarterfinals',
+  'دور الـ 4': 'Semifinals (Top 4)',
   'نصف النهائي': 'Semifinals',
+  'المركز الثالث والرابع': '3rd & 4th Place',
   'النهائي': 'Final',
 };
 
@@ -60,7 +66,9 @@ export function translateRoundName(roundName: string, lang: Language): string {
 
 export function translateLeg(leg: BracketMatch['leg'] | undefined, lang: Language): string {
   if (!leg) return lang === 'ar' ? 'مباراة واحدة' : 'Single Match';
-  if (lang === 'ar') return leg;
+  if (lang === 'ar') {
+    return leg === 'عودة' ? 'إياب' : leg;
+  }
   switch (leg) {
     case 'ذهاب':
       return '1st Leg';
@@ -202,13 +210,13 @@ export function translateGameInfo(
     };
   }
 
-  if (game.slug === 'pool8') {
+  if (game.slug === 'ctr') {
     return {
-      displayName: game.nameEn,
-      modeLabel: '1v1 & 2v2 Challenges',
-      scoringSystem: 'Single Elimination',
+      displayName: game.nameEn || 'Crash Team Racing Nitro-Fueled',
+      modeLabel: '1v1 & 2v2 Races',
+      scoringSystem: 'Single Elimination / Race Points',
       summary:
-        'Online and venue-hosted 1v1 solo and 2v2 duo billiard tournaments tracked via Player ID.',
+        'Online and venue-hosted 1v1 solo and 2v2 duo Crash Team Racing Nitro-Fueled tournaments across classic tracks.',
       rulesHighlights: game.rulesHighlights,
     };
   }

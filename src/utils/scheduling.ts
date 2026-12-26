@@ -132,6 +132,7 @@ export function suggestMatchStatusFromSchedule(params: {
   date?: string;
   time?: string;
   period?: MatchPeriod;
+  scheduledAtMs?: number | null;
   hasWinner?: boolean;
   scoreA?: number | null;
   scoreB?: number | null;
@@ -147,11 +148,10 @@ export function suggestMatchStatusFromSchedule(params: {
     });
   if (resultRecorded) return 'completed';
 
-  const scheduledMs = buildScheduledTimestampMs(
-    params.date,
-    params.time,
-    params.period
-  );
+  const scheduledMs =
+    typeof params.scheduledAtMs === 'number' && Number.isFinite(params.scheduledAtMs)
+      ? params.scheduledAtMs
+      : buildScheduledTimestampMs(params.date, params.time, params.period);
   if (scheduledMs === null) return 'upcoming';
 
   const now = params.nowMs ?? Date.now();

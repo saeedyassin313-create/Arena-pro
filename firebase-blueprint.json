@@ -311,7 +311,7 @@
       "properties": {
         "slug": {
           "type": "string",
-          "enum": ["pool8", "fc27", "custom"]
+          "enum": ["ctr", "pool8", "fc27", "custom"]
         },
         "nameAr": {
           "type": "string",
@@ -375,7 +375,7 @@
         },
         "gameSlug": {
           "type": "string",
-          "enum": ["pool8", "fc27", "custom"]
+          "enum": ["ctr", "pool8", "fc27", "custom"]
         },
         "customGameName": {
           "type": "string",
@@ -396,6 +396,14 @@
         "prizePool": {
           "type": "string",
           "maxLength": 120
+        },
+        "entryFee": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "feePaymentNote": {
+          "type": "string",
+          "maxLength": 240
         },
         "maxSlots": {
           "type": "number"
@@ -530,6 +538,38 @@
         },
         "assignedSeatIndex": {
           "type": "number"
+        },
+        "feeStatus": {
+          "type": "string",
+          "enum": ["pending", "paid", "waived"]
+        },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["cash", "instapay", "vodafone_cash", "free"]
+        },
+        "paymentRef": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "feeConfirmedAt": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "feeVerificationState": {
+          "type": "string",
+          "enum": ["unverified", "under_review", "auto_verified", "admin_verified", "rejected"]
+        },
+        "feeVerificationNote": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "feeRejectionReason": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "paymentProofSubmittedAt": {
+          "type": "string",
+          "maxLength": 60
         },
         "createdAt": {
           "type": "string",
@@ -792,6 +832,106 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "PaymentProofDoc": {
+      "title": "PaymentProofDoc",
+      "description": "Private entry-fee transfer proof screenshot and AI verification metadata readable only by submitter or Admin.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "tournamentId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "participantId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "submittedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["cash", "instapay", "vodafone_cash", "free"]
+        },
+        "paymentRef": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "receiptImageUrl": {
+          "type": "string",
+          "maxLength": 250000
+        },
+        "verificationState": {
+          "type": "string",
+          "enum": ["unverified", "under_review", "auto_verified", "admin_verified", "rejected"]
+        },
+        "verificationNote": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "tournamentId",
+        "participantId",
+        "submittedByUid",
+        "verificationState",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SiteSettingDoc": {
+      "title": "SiteSettingDoc",
+      "description": "Public non-PII platform status configuration such as global maintenance mode and countdown target controlled by verified admins.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "maintenanceMode": {
+          "type": "boolean"
+        },
+        "maintenanceEndsAtMs": {
+          "type": "number"
+        },
+        "maintenanceDurationMs": {
+          "type": "number"
+        },
+        "maintenanceShowPacman": {
+          "type": "boolean"
+        },
+        "updatedAtMs": {
+          "type": "number"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "maintenanceMode", "updatedAtMs", "updatedByUid", "updatedAt"]
     }
   },
   "firestore": {
@@ -846,6 +986,14 @@
     "/chatMessages/{messageId}": {
       "schema": { "$ref": "#/entities/ChatMessageDoc" },
       "description": "Real-time direct and team chat messages synced via Firestore."
+    },
+    "/paymentProofs/{proofId}": {
+      "schema": { "$ref": "#/entities/PaymentProofDoc" },
+      "description": "Private entry-fee transfer receipts readable only by owner or Admin."
+    },
+    "/siteSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/SiteSettingDoc" },
+      "description": "Public non-PII platform availability settings (e.g. maintenance mode) writable only by verified admins."
     }
   }
 }

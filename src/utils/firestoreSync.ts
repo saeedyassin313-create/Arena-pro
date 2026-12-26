@@ -18,16 +18,19 @@ import type {
   BracketMatch,
   BracketParticipant,
   BracketRound,
+  FeeVerificationState,
   FriendChatMessage,
   FriendRequest,
   GameInfo,
   LiveFeedItem,
+  PaymentMethod,
   PlatformState,
   PlayerProfile,
   ResultSubmission,
   TeamMember,
   Tournament,
 } from '../types.ts';
+import { filterOutDummyLiveFeed, isDummyLiveFeedItem } from './dummyFeed.ts';
 import { isValidEmailAddress, normalizeEmail, sanitizeWhatsappInput } from './validation.ts';
 
 function utf8ToHex(input: string): string {
@@ -464,6 +467,7 @@ function sanitizeParticipantForCloud(p: BracketParticipant | null): Record<strin
     seed: Number(p.seed) || 1,
     gameId: String(p.gameId || '').slice(0, 50),
     isTeam: Boolean(p.isTeam),
+    ...(p.isDummy ? { isDummy: true } : {}),
   };
 }
 
@@ -475,14 +479,24 @@ function sanitizeMatchForCloud(m: BracketMatch): Record<string, unknown> {
     groupName: String(m.groupName || '').slice(0, 60),
     ...(typeof m.seatA === 'number' ? { seatA: m.seatA } : {}),
     ...(typeof m.seatB === 'number' ? { seatB: m.seatB } : {}),
+    ...(typeof m.tieIndex === 'number' ? { tieIndex: m.tieIndex } : {}),
+    ...(m.isThirdPlace ? { isThirdPlace: true } : {}),
     ...(m.leg ? { leg: m.leg } : {}),
     ...(m.scheduledAt ? { scheduledAt: String(m.scheduledAt).slice(0, 120) } : {}),
+    ...(typeof m.scheduledAtMs === 'number' && Number.isFinite(m.scheduledAtMs)
+      ? { scheduledAtMs: m.scheduledAtMs }
+      : {}),
+    ...(m.scheduledDate ? { scheduledDate: String(m.scheduledDate).slice(0, 20) } : {}),
+    ...(m.scheduledTime ? { scheduledTime: String(m.scheduledTime).slice(0, 20) } : {}),
+    ...(m.scheduledPeriod ? { scheduledPeriod: m.scheduledPeriod } : {}),
+    ...(m.scheduledDay ? { scheduledDay: String(m.scheduledDay).slice(0, 30) } : {}),
     ...(m.pairKey ? { pairKey: String(m.pairKey).slice(0, 160) } : {}),
     participantA: sanitizeParticipantForCloud(m.participantA),
     participantB: sanitizeParticipantForCloud(m.participantB),
     scoreA: typeof m.scoreA === 'number' ? m.scoreA : null,
     scoreB: typeof m.scoreB === 'number' ? m.scoreB : null,
     winnerId: m.winnerId ? String(m.winnerId).slice(0, 128) : null,
+    ...(m.tieWinnerId ? { tieWinnerId: String(m.tieWinnerId).slice(0, 128) } : {}),
     status: m.status || 'upcoming',
   };
 }
@@ -508,7 +522,7 @@ export async function syncTournamentToFirestore(tournament: Tournament): Promise
   const updatablePayload: Record<string, unknown> = {
     title: String(tournament.title || 'Tournament').trim().slice(0, 160),
     gameSlug:
-      tournament.gameSlug === 'pool8' || tournament.gameSlug === 'fc27'
+      tournament.gameSlug === 'ctr' || tournament.gameSlug === 'fc27'
         ? tournament.gameSlug
         : 'custom',
     customGameName: tournament.customGameName
@@ -521,6 +535,10 @@ export async function syncTournamentToFirestore(tournament: Tournament): Promise
     formatLabel: String(tournament.formatLabel || '').slice(0, 120),
     venueName: String(tournament.venueName || '').slice(0, 160),
     prizePool: String(tournament.prizePool || '').slice(0, 120),
+    entryFee: String(tournament.entryFee || 'مجاني').slice(0, 60),
+    feePaymentNote: tournament.feePaymentNote
+      ? String(tournament.feePaymentNote).trim().slice(0, 240)
+      : null,
     maxSlots: Math.min(64, Math.max(4, Number(tournament.maxSlots) || 32)),
     registeredCount: Math.min(64, Math.max(0, Number(tournament.registeredCount) || 0)),
     registrationOpen: Boolean(tournament.registrationOpen),
@@ -558,6 +576,63 @@ export async function syncTournamentToFirestore(tournament: Tournament): Promise
   }
 }
 
+export async function deleteLiveFeedItemsFromFirestore(feedIds: string[]): Promise<void> {
+  if (!(await isCurrentUserFirestoreAdmin())) return;
+  const validIds = Array.from(new Set(feedIds.filter((id) => isValidFirebaseDocId(id))));
+  for (const id of validIds) {
+    await deleteDoc(doc(db, 'liveFeed', id)).catch(() => {});
+  }
+}
+
+export async function deleteAllLiveFeedFromFirestore(tournamentId?: string): Promise<void> {
+  if (!(await isCurrentUserFirestoreAdmin())) return;
+  try {
+    const snap = tournamentId
+      ? await getDocs(query(collection(db, 'liveFeed'), where('tournamentId', '==', tournamentId)))
+      : await getDocs(collection(db, 'liveFeed'));
+    for (const d of snap.docs) {
+      await deleteDoc(d.ref).catch(() => {});
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, 'liveFeed');
+  }
+}
+
+export async function purgeDummyLiveFeedFromFirestore(
+  tournaments: Tournament[] = []
+): Promise<number> {
+  if (!(await isCurrentUserFirestoreAdmin())) return 0;
+  try {
+    const snap = await getDocs(collection(db, 'liveFeed'));
+    let removed = 0;
+    for (const d of snap.docs) {
+      const data = d.data() as Record<string, unknown>;
+      const item: LiveFeedItem = {
+        id: String(data.id || d.id),
+        tournamentId: String(data.tournamentId || ''),
+        tournamentTitle: String(data.tournamentTitle || ''),
+        gameName: String(data.gameName || ''),
+        roundName: String(data.roundName || ''),
+        matchNumber: Number(data.matchNumber) || 1,
+        groupName: String(data.groupName || ''),
+        participantAName: String(data.participantAName || ''),
+        participantBName: String(data.participantBName || ''),
+        scoreA: Number(data.scoreA) || 0,
+        scoreB: Number(data.scoreB) || 0,
+        winnerName: String(data.winnerName || ''),
+        approvedAt: String(data.approvedAt || ''),
+      };
+      if (isDummyLiveFeedItem(item, tournaments)) {
+        await deleteDoc(d.ref).catch(() => {});
+        removed++;
+      }
+    }
+    return removed;
+  } catch {
+    return 0;
+  }
+}
+
 export async function deleteTournamentFromFirestore(tournamentId: string): Promise<void> {
   if (!(await isCurrentUserFirestoreAdmin())) return;
   if (!isValidFirebaseDocId(tournamentId)) return;
@@ -568,6 +643,7 @@ export async function deleteTournamentFromFirestore(tournamentId: string): Promi
     for (const r of regSnap.docs) {
       await deleteDoc(r.ref).catch(() => {});
     }
+    await deleteAllLiveFeedFromFirestore(tournamentId);
     await deleteDoc(doc(db, 'tournaments', tournamentId));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, docPath);
@@ -708,6 +784,26 @@ export async function syncRegistrationToFirestore(
         isTeam: Boolean(participant.isTeam),
         ...(typeof assignedSeatIndex === 'number' && assignedSeatIndex >= 0 && assignedSeatIndex <= 3
           ? { assignedSeatIndex }
+          : {}),
+        ...(participant.feeStatus ? { feeStatus: participant.feeStatus } : {}),
+        ...(participant.paymentMethod ? { paymentMethod: participant.paymentMethod } : {}),
+        ...(participant.paymentRef
+          ? { paymentRef: String(participant.paymentRef).slice(0, 80) }
+          : {}),
+        ...(participant.feeConfirmedAt
+          ? { feeConfirmedAt: String(participant.feeConfirmedAt).slice(0, 60) }
+          : {}),
+        ...(participant.feeVerificationState
+          ? { feeVerificationState: participant.feeVerificationState }
+          : {}),
+        ...(participant.feeVerificationNote
+          ? { feeVerificationNote: String(participant.feeVerificationNote).slice(0, 240) }
+          : {}),
+        ...(participant.feeRejectionReason
+          ? { feeRejectionReason: String(participant.feeRejectionReason).slice(0, 200) }
+          : {}),
+        ...(participant.paymentProofSubmittedAt
+          ? { paymentProofSubmittedAt: String(participant.paymentProofSubmittedAt).slice(0, 60) }
           : {}),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -919,12 +1015,26 @@ export async function loadPublicPlatformFromFirestore(): Promise<{
       getDocs(collection(db, 'liveFeed')),
     ]);
 
+    const crashDefaultGame: GameInfo = {
+      slug: 'ctr',
+      nameAr: 'كراش تيم ريسينج (CTR)',
+      nameEn: 'Crash Team Racing Nitro-Fueled',
+      modeLabel: 'سباقات 1v1 و 2v2',
+      scoringSystem: 'خروج المغلوب / نقاط السباق',
+      teamSize: 1,
+      imageUrl: '/assets/aistudio/54604e9a2dfd69c7cacef0faf07b2189b9f31c746655590e011a533eb7f79b8d_090c4a40.jpeg',
+      activePlayersCount: 1640,
+      summary: 'سباقات وتحديات Crash Team Racing Nitro-Fueled الفردية 1v1 والثنائية 2v2 على الحلبات الكلاسيكية.',
+      rulesHighlights: [],
+    };
+
     for (const d of gamesSnap.docs) {
       const data = d.data() as Record<string, unknown>;
-      const slug = String(data.slug || d.id) as GameInfo['slug'];
-      if (slug === 'pool8' || slug === 'fc27' || slug === 'custom') {
+      const rawSlug = String(data.slug || d.id);
+      if (rawSlug === 'pool8') continue;
+      if (rawSlug === 'ctr' || rawSlug === 'fc27' || rawSlug === 'custom') {
         games.push({
-          slug,
+          slug: rawSlug,
           nameAr: String(data.nameAr || ''),
           nameEn: String(data.nameEn || ''),
           modeLabel: String(data.modeLabel || ''),
@@ -940,6 +1050,9 @@ export async function loadPublicPlatformFromFirestore(): Promise<{
         });
       }
     }
+    if (games.length > 0 && !games.some((g) => g.slug === 'ctr')) {
+      games.unshift(crashDefaultGame);
+    }
 
     for (const d of tournamentsSnap.docs) {
       const data = d.data() as Record<string, unknown>;
@@ -948,7 +1061,7 @@ export async function loadPublicPlatformFromFirestore(): Promise<{
         id,
         title: String(data.title || ''),
         gameSlug:
-          data.gameSlug === 'pool8' || data.gameSlug === 'fc27'
+          data.gameSlug === 'ctr' || data.gameSlug === 'fc27'
             ? data.gameSlug
             : 'custom',
         customGameName: data.customGameName ? String(data.customGameName) : undefined,
@@ -957,6 +1070,8 @@ export async function loadPublicPlatformFromFirestore(): Promise<{
         formatLabel: String(data.formatLabel || ''),
         venueName: String(data.venueName || ''),
         prizePool: String(data.prizePool || ''),
+        entryFee: data.entryFee ? String(data.entryFee) : undefined,
+        feePaymentNote: data.feePaymentNote ? String(data.feePaymentNote) : undefined,
         maxSlots: (Number(data.maxSlots) || 32) as Tournament['maxSlots'],
         registeredCount: Number(data.registeredCount) || 0,
         registrationOpen: Boolean(data.registrationOpen),
@@ -975,10 +1090,20 @@ export async function loadPublicPlatformFromFirestore(): Promise<{
       });
     }
 
+    const canListAllRegs = await isCurrentUserFirestoreAdmin().catch(() => false);
+    const currentUid = auth.currentUser?.uid || '';
     await Promise.all(
       tournaments.map(async (t) => {
+        if (!canListAllRegs && !currentUid) return;
         try {
-          const regSnap = await getDocs(collection(db, 'tournaments', t.id, 'registrations'));
+          const regSnap = canListAllRegs
+            ? await getDocs(collection(db, 'tournaments', t.id, 'registrations'))
+            : await getDocs(
+                query(
+                  collection(db, 'tournaments', t.id, 'registrations'),
+                  where('registeredByUid', '==', currentUid)
+                )
+              );
           const list: CloudRegistrationRecord[] = [];
           for (const rd of regSnap.docs) {
             const data = rd.data() as Record<string, unknown>;
@@ -1007,6 +1132,40 @@ export async function loadPublicPlatformFromFirestore(): Promise<{
                 seed: Number(data.seed) || 1,
                 gameId: String(data.gameId || ''),
                 isTeam: Boolean(data.isTeam),
+                feeStatus:
+                  data.feeStatus === 'paid' ||
+                  data.feeStatus === 'pending' ||
+                  data.feeStatus === 'waived'
+                    ? data.feeStatus
+                    : undefined,
+                paymentMethod:
+                  data.paymentMethod === 'cash' ||
+                  data.paymentMethod === 'instapay' ||
+                  data.paymentMethod === 'vodafone_cash' ||
+                  data.paymentMethod === 'fawaterak' ||
+                  data.paymentMethod === 'sha7nawy' ||
+                  data.paymentMethod === 'free'
+                    ? data.paymentMethod
+                    : undefined,
+                paymentRef: data.paymentRef ? String(data.paymentRef) : undefined,
+                feeConfirmedAt: data.feeConfirmedAt ? String(data.feeConfirmedAt) : undefined,
+                feeVerificationState:
+                  data.feeVerificationState === 'unverified' ||
+                  data.feeVerificationState === 'under_review' ||
+                  data.feeVerificationState === 'auto_verified' ||
+                  data.feeVerificationState === 'admin_verified' ||
+                  data.feeVerificationState === 'rejected'
+                    ? (data.feeVerificationState as FeeVerificationState)
+                    : undefined,
+                feeVerificationNote: data.feeVerificationNote
+                  ? String(data.feeVerificationNote)
+                  : undefined,
+                feeRejectionReason: data.feeRejectionReason
+                  ? String(data.feeRejectionReason)
+                  : undefined,
+                paymentProofSubmittedAt: data.paymentProofSubmittedAt
+                  ? String(data.paymentProofSubmittedAt)
+                  : undefined,
               },
             });
           }
@@ -1021,7 +1180,7 @@ export async function loadPublicPlatformFromFirestore(): Promise<{
 
     for (const d of feedSnap.docs) {
       const data = d.data() as Record<string, unknown>;
-      liveFeed.push({
+      const item: LiveFeedItem = {
         id: String(data.id || d.id),
         tournamentId: String(data.tournamentId || ''),
         tournamentTitle: String(data.tournamentTitle || ''),
@@ -1035,7 +1194,10 @@ export async function loadPublicPlatformFromFirestore(): Promise<{
         scoreB: Number(data.scoreB) || 0,
         winnerName: String(data.winnerName || ''),
         approvedAt: String(data.approvedAt || ''),
-      });
+      };
+      if (!isDummyLiveFeedItem(item, tournaments)) {
+        liveFeed.push(item);
+      }
     }
   } catch {
     // non-fatal offline / public read fallback
@@ -1054,17 +1216,31 @@ export async function loadPublicPlatformFromFirestore(): Promise<{
   }
 }
 
+export interface CloudPaymentProofRecord {
+  id: string;
+  tournamentId: string;
+  participantId: string;
+  submittedByUid: string;
+  paymentMethod?: PaymentMethod;
+  paymentRef?: string;
+  receiptImageUrl?: string;
+  verificationState: FeeVerificationState;
+  verificationNote?: string;
+}
+
 export async function loadAdminCloudExtras(): Promise<{
   adminHandles: string[];
   submissions: ResultSubmission[];
+  paymentProofs: CloudPaymentProofRecord[];
 }> {
   const user = auth.currentUser;
   if (!user || !user.emailVerified) {
-    return { adminHandles: [], submissions: [] };
+    return { adminHandles: [], submissions: [], paymentProofs: [] };
   }
 
   let adminHandles: string[] = [];
   const submissions: ResultSubmission[] = [];
+  const paymentProofs: CloudPaymentProofRecord[] = [];
   const isAdmin = await isCurrentUserFirestoreAdmin();
 
   if (isAdmin) {
@@ -1123,7 +1299,46 @@ export async function loadAdminCloudExtras(): Promise<{
     // ignore
   }
 
-  return { adminHandles, submissions };
+  try {
+    const proofSnap = isAdmin
+      ? await getDocs(collection(db, 'paymentProofs'))
+      : await getDocs(
+          query(collection(db, 'paymentProofs'), where('submittedByUid', '==', user.uid))
+        );
+    for (const d of proofSnap.docs) {
+      const data = d.data() as Record<string, unknown>;
+      paymentProofs.push({
+        id: String(data.id || d.id),
+        tournamentId: String(data.tournamentId || ''),
+        participantId: String(data.participantId || ''),
+        submittedByUid: String(data.submittedByUid || ''),
+        paymentMethod:
+          data.paymentMethod === 'cash' ||
+          data.paymentMethod === 'instapay' ||
+          data.paymentMethod === 'vodafone_cash' ||
+          data.paymentMethod === 'fawaterak' ||
+          data.paymentMethod === 'sha7nawy' ||
+          data.paymentMethod === 'free'
+            ? data.paymentMethod
+            : undefined,
+        paymentRef: data.paymentRef ? String(data.paymentRef) : undefined,
+        receiptImageUrl: data.receiptImageUrl ? String(data.receiptImageUrl) : undefined,
+        verificationState:
+          data.verificationState === 'unverified' ||
+          data.verificationState === 'under_review' ||
+          data.verificationState === 'auto_verified' ||
+          data.verificationState === 'admin_verified' ||
+          data.verificationState === 'rejected'
+            ? (data.verificationState as FeeVerificationState)
+            : 'under_review',
+        verificationNote: data.verificationNote ? String(data.verificationNote) : undefined,
+      });
+    }
+  } catch {
+    // ignore
+  }
+
+  return { adminHandles, submissions, paymentProofs };
 }
 
 export async function syncAdminSnapshotToFirestore(state: PlatformState): Promise<void> {
@@ -1141,7 +1356,7 @@ export async function syncAdminSnapshotToFirestore(state: PlatformState): Promis
     tasks.push(syncTournamentToFirestore(t).catch(() => {}));
   }
 
-  for (const item of (state.liveFeed || []).slice(0, 30)) {
+  for (const item of filterOutDummyLiveFeed(state.liveFeed || [], state.tournaments || []).slice(0, 30)) {
     tasks.push(syncLiveFeedItemToFirestore(item).catch(() => {}));
   }
 
@@ -1167,6 +1382,13 @@ export async function syncRegistrationCheckInToFirestore(
     : [];
 
   const regColPath = `tournaments/${tournamentId}/registrations`;
+  const feePatch = {
+    ...(participant.feeStatus ? { feeStatus: participant.feeStatus } : {}),
+    ...(participant.paymentMethod ? { paymentMethod: participant.paymentMethod } : {}),
+    ...(participant.feeConfirmedAt
+      ? { feeConfirmedAt: String(participant.feeConfirmedAt).slice(0, 60) }
+      : {}),
+  };
   try {
     const regId = participant.registeredByUid
       ? sanitizeDocId(`reg_${participant.registeredByUid}`, 'reg')
@@ -1177,6 +1399,7 @@ export async function syncRegistrationCheckInToFirestore(
       if (snap.exists()) {
         await updateDoc(ref, {
           checkedInHandles: cleanCheckedIn,
+          ...feePatch,
           updatedAt: serverTimestamp(),
         });
         return;
@@ -1190,8 +1413,64 @@ export async function syncRegistrationCheckInToFirestore(
     for (const d of snap.docs) {
       await updateDoc(d.ref, {
         checkedInHandles: cleanCheckedIn,
+        ...feePatch,
         updatedAt: serverTimestamp(),
       });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, regColPath);
+  }
+}
+
+export async function syncRegistrationFeeToFirestore(
+  tournamentId: string,
+  participant: BracketParticipant
+): Promise<void> {
+  if (!(await isCurrentUserFirestoreAdmin())) return;
+  if (!isValidFirebaseDocId(tournamentId)) return;
+
+  const regColPath = `tournaments/${tournamentId}/registrations`;
+  const feePatch: Record<string, unknown> = {
+    feeStatus: participant.feeStatus || 'pending',
+    ...(participant.paymentMethod ? { paymentMethod: participant.paymentMethod } : {}),
+    paymentRef: participant.paymentRef ? String(participant.paymentRef).slice(0, 80) : null,
+    feeConfirmedAt: participant.feeConfirmedAt
+      ? String(participant.feeConfirmedAt).slice(0, 60)
+      : null,
+    ...(participant.feeVerificationState
+      ? { feeVerificationState: participant.feeVerificationState }
+      : {}),
+    feeVerificationNote: participant.feeVerificationNote
+      ? String(participant.feeVerificationNote).slice(0, 240)
+      : null,
+    feeRejectionReason: participant.feeRejectionReason
+      ? String(participant.feeRejectionReason).slice(0, 200)
+      : null,
+    paymentProofSubmittedAt: participant.paymentProofSubmittedAt
+      ? String(participant.paymentProofSubmittedAt).slice(0, 60)
+      : null,
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    const regId = participant.registeredByUid
+      ? sanitizeDocId(`reg_${participant.registeredByUid}`, 'reg')
+      : '';
+    if (regId && isValidFirebaseDocId(regId)) {
+      const ref = doc(db, 'tournaments', tournamentId, 'registrations', regId);
+      const snap = await getDoc(ref);
+      if (snap.exists()) {
+        await updateDoc(ref, feePatch);
+        return;
+      }
+    }
+    const q = query(
+      collection(db, 'tournaments', tournamentId, 'registrations'),
+      where('participantId', '==', participant.id)
+    );
+    const snap = await getDocs(q);
+    for (const d of snap.docs) {
+      await updateDoc(d.ref, feePatch);
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, regColPath);
@@ -1271,10 +1550,11 @@ export function subscribeToPublicPlatform(handlers: {
           const games: GameInfo[] = [];
           for (const d of snap.docs) {
             const data = d.data() as Record<string, unknown>;
-            const slug = String(data.slug || d.id) as GameInfo['slug'];
-            if (slug === 'pool8' || slug === 'fc27' || slug === 'custom') {
+            const rawSlug = String(data.slug || d.id);
+            if (rawSlug === 'pool8') continue;
+            if (rawSlug === 'ctr' || rawSlug === 'fc27' || rawSlug === 'custom') {
               games.push({
-                slug,
+                slug: rawSlug,
                 nameAr: String(data.nameAr || ''),
                 nameEn: String(data.nameEn || ''),
                 modeLabel: String(data.modeLabel || ''),
@@ -1289,6 +1569,20 @@ export function subscribeToPublicPlatform(handlers: {
                 updatedAtMs: Number(data.updatedAtMs) || 0,
               });
             }
+          }
+          if (games.length > 0 && !games.some((g) => g.slug === 'ctr')) {
+            games.unshift({
+              slug: 'ctr',
+              nameAr: 'كراش تيم ريسينج (CTR)',
+              nameEn: 'Crash Team Racing Nitro-Fueled',
+              modeLabel: 'سباقات 1v1 و 2v2',
+              scoringSystem: 'خروج المغلوب / نقاط السباق',
+              teamSize: 1,
+              imageUrl: '/assets/aistudio/54604e9a2dfd69c7cacef0faf07b2189b9f31c746655590e011a533eb7f79b8d_090c4a40.jpeg',
+              activePlayersCount: 1640,
+              summary: 'سباقات وتحديات Crash Team Racing Nitro-Fueled الفردية 1v1 والثنائية 2v2 على الحلبات الكلاسيكية.',
+              rulesHighlights: [],
+            });
           }
           if (games.length > 0) handlers.onGames?.(games);
         },
@@ -1311,7 +1605,7 @@ export function subscribeToPublicPlatform(handlers: {
               id: String(data.id || d.id),
               title: String(data.title || ''),
               gameSlug:
-                data.gameSlug === 'pool8' || data.gameSlug === 'fc27'
+                data.gameSlug === 'ctr' || data.gameSlug === 'fc27'
                   ? data.gameSlug
                   : 'custom',
               customGameName: data.customGameName ? String(data.customGameName) : undefined,
@@ -1320,6 +1614,8 @@ export function subscribeToPublicPlatform(handlers: {
               formatLabel: String(data.formatLabel || ''),
               venueName: String(data.venueName || ''),
               prizePool: String(data.prizePool || ''),
+              entryFee: data.entryFee ? String(data.entryFee) : undefined,
+              feePaymentNote: data.feePaymentNote ? String(data.feePaymentNote) : undefined,
               maxSlots: (Number(data.maxSlots) || 32) as Tournament['maxSlots'],
               registeredCount: Number(data.registeredCount) || 0,
               registrationOpen: Boolean(data.registrationOpen),
@@ -1354,25 +1650,27 @@ export function subscribeToPublicPlatform(handlers: {
       onSnapshot(
         collection(db, feedPath),
         (snap) => {
-          const liveFeed: LiveFeedItem[] = snap.docs.map((d) => {
-            const data = d.data() as Record<string, unknown>;
-            return {
-              id: String(data.id || d.id),
-              tournamentId: String(data.tournamentId || ''),
-              tournamentTitle: String(data.tournamentTitle || ''),
-              gameName: String(data.gameName || ''),
-              roundName: String(data.roundName || ''),
-              matchNumber: Number(data.matchNumber) || 1,
-              groupName: String(data.groupName || ''),
-              participantAName: String(data.participantAName || ''),
-              participantBName: String(data.participantBName || ''),
-              scoreA: Number(data.scoreA) || 0,
-              scoreB: Number(data.scoreB) || 0,
-              winnerName: String(data.winnerName || ''),
-              approvedAt: String(data.approvedAt || ''),
-            };
-          });
-          if (liveFeed.length > 0) handlers.onLiveFeed?.(liveFeed);
+          const liveFeed: LiveFeedItem[] = filterOutDummyLiveFeed(
+            snap.docs.map((d) => {
+              const data = d.data() as Record<string, unknown>;
+              return {
+                id: String(data.id || d.id),
+                tournamentId: String(data.tournamentId || ''),
+                tournamentTitle: String(data.tournamentTitle || ''),
+                gameName: String(data.gameName || ''),
+                roundName: String(data.roundName || ''),
+                matchNumber: Number(data.matchNumber) || 1,
+                groupName: String(data.groupName || ''),
+                participantAName: String(data.participantAName || ''),
+                participantBName: String(data.participantBName || ''),
+                scoreA: Number(data.scoreA) || 0,
+                scoreB: Number(data.scoreB) || 0,
+                winnerName: String(data.winnerName || ''),
+                approvedAt: String(data.approvedAt || ''),
+              };
+            })
+          );
+          handlers.onLiveFeed?.(liveFeed);
         },
         (error) => {
           handleFirestoreError(error, OperationType.LIST, feedPath);
@@ -1579,5 +1877,173 @@ export function subscribeToUserRealtime(
   return () => {
     for (const u of unsubs) u();
   };
+}
+
+export async function syncPaymentProofToFirestore(
+  tournamentId: string,
+  participant: BracketParticipant
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified) return;
+  if (!isValidFirebaseDocId(tournamentId)) return;
+  const proofId = sanitizeDocId(`proof_${tournamentId}_${participant.id}`, 'proof');
+  if (!isValidFirebaseDocId(proofId)) return;
+
+  const isAdmin = await isCurrentUserFirestoreAdmin();
+  const safeImageUrl =
+    participant.paymentProofUrl && participant.paymentProofUrl.length <= 240000
+      ? participant.paymentProofUrl
+      : null;
+
+  const state: FeeVerificationState = isAdmin
+    ? participant.feeVerificationState || 'under_review'
+    : 'under_review';
+
+  const docPath = `paymentProofs/${proofId}`;
+  try {
+    const ref = doc(db, 'paymentProofs', proofId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        id: proofId,
+        tournamentId,
+        participantId: String(participant.id).slice(0, 128),
+        submittedByUid: isAdmin && participant.registeredByUid ? participant.registeredByUid : user.uid,
+        ...(participant.paymentMethod ? { paymentMethod: participant.paymentMethod } : {}),
+        paymentRef: participant.paymentRef ? String(participant.paymentRef).slice(0, 80) : null,
+        receiptImageUrl: safeImageUrl,
+        verificationState: state,
+        verificationNote: participant.feeVerificationNote
+          ? String(participant.feeVerificationNote).slice(0, 240)
+          : null,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        ...(participant.paymentMethod ? { paymentMethod: participant.paymentMethod } : {}),
+        paymentRef: participant.paymentRef ? String(participant.paymentRef).slice(0, 80) : null,
+        receiptImageUrl: safeImageUrl,
+        verificationState: state,
+        verificationNote: participant.feeVerificationNote
+          ? String(participant.feeVerificationNote).slice(0, 240)
+          : null,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, docPath);
+  }
+}
+
+export async function syncOwnerRegistrationProofMetaToFirestore(
+  tournamentId: string,
+  participant: BracketParticipant
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified) return;
+  if (!isValidFirebaseDocId(tournamentId)) return;
+  const regId = sanitizeDocId(`reg_${user.uid}`, 'reg');
+  if (!isValidFirebaseDocId(regId)) return;
+
+  const regPath = `tournaments/${tournamentId}/registrations/${regId}`;
+  try {
+    const ref = doc(db, 'tournaments', tournamentId, 'registrations', regId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
+    const existingData = snap.data() as Record<string, unknown>;
+    if (existingData.feeStatus === 'paid' || existingData.registeredByUid !== user.uid) return;
+    await updateDoc(ref, {
+      ...(participant.paymentMethod ? { paymentMethod: participant.paymentMethod } : {}),
+      paymentRef: participant.paymentRef ? String(participant.paymentRef).slice(0, 80) : null,
+      feeVerificationState: 'under_review',
+      feeVerificationNote: participant.feeVerificationNote
+        ? String(participant.feeVerificationNote).slice(0, 240)
+        : null,
+      paymentProofSubmittedAt: participant.paymentProofSubmittedAt
+        ? String(participant.paymentProofSubmittedAt).slice(0, 60)
+        : null,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, regPath);
+  }
+}
+
+export interface MaintenanceCloudState {
+  maintenanceMode: boolean;
+  updatedAtMs: number;
+  maintenanceEndsAtMs: number;
+  maintenanceDurationMs: number;
+  maintenanceShowPacman: boolean;
+}
+
+export async function syncMaintenanceModeToFirestore(
+  maintenanceMode: boolean,
+  updatedAtMs: number,
+  maintenanceEndsAtMs = 0,
+  maintenanceDurationMs = 0,
+  maintenanceShowPacman = true
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified || !(await isCurrentUserFirestoreAdmin())) return;
+  const docPath = 'siteSettings/maintenance';
+  try {
+    await setDoc(doc(db, 'siteSettings', 'maintenance'), {
+      id: 'maintenance',
+      maintenanceMode: Boolean(maintenanceMode),
+      maintenanceEndsAtMs: maintenanceMode ? Math.max(0, Number(maintenanceEndsAtMs) || 0) : 0,
+      maintenanceDurationMs: maintenanceMode ? Math.max(0, Number(maintenanceDurationMs) || 0) : 0,
+      maintenanceShowPacman: Boolean(maintenanceShowPacman),
+      updatedAtMs: Number(updatedAtMs) || Date.now(),
+      updatedByUid: user.uid,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, docPath);
+  }
+}
+
+export async function loadMaintenanceModeFromFirestore(): Promise<MaintenanceCloudState | null> {
+  try {
+    const snap = await getDoc(doc(db, 'siteSettings', 'maintenance'));
+    if (!snap.exists()) return null;
+    const d = snap.data() as Record<string, unknown>;
+    return {
+      maintenanceMode: Boolean(d.maintenanceMode),
+      updatedAtMs: Number(d.updatedAtMs) || 0,
+      maintenanceEndsAtMs: Math.max(0, Number(d.maintenanceEndsAtMs) || 0),
+      maintenanceDurationMs: Math.max(0, Number(d.maintenanceDurationMs) || 0),
+      maintenanceShowPacman: d.maintenanceShowPacman !== false,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function subscribeMaintenanceModeInFirestore(
+  onUpdate: (data: MaintenanceCloudState) => void
+): () => void {
+  try {
+    return onSnapshot(
+      doc(db, 'siteSettings', 'maintenance'),
+      (snap) => {
+        if (!snap.exists()) return;
+        const d = snap.data() as Record<string, unknown>;
+        onUpdate({
+          maintenanceMode: Boolean(d.maintenanceMode),
+          updatedAtMs: Number(d.updatedAtMs) || 0,
+          maintenanceEndsAtMs: Math.max(0, Number(d.maintenanceEndsAtMs) || 0),
+          maintenanceDurationMs: Math.max(0, Number(d.maintenanceDurationMs) || 0),
+          maintenanceShowPacman: d.maintenanceShowPacman !== false,
+        });
+      },
+      () => {
+        // non-fatal fallback to server WebSocket / polling
+      }
+    );
+  } catch {
+    return () => {};
+  }
 }
 

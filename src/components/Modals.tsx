@@ -1,31 +1,56 @@
 import { useEffect, useState, type ChangeEvent } from 'react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   AlertCircle,
   Check,
   CheckCircle2,
+  Clock,
+  Eye,
   Loader2,
   LogIn,
   Mail,
   Phone,
   ShieldCheck,
+  Ticket,
   Trophy,
   Upload,
   UserCheck,
+  UserPlus,
   Users,
+  Wallet,
   X,
 } from 'lucide-react';
+import { isInAppBrowser } from '../firebase.ts';
 import { useLanguage } from '../i18n/LanguageContext.tsx';
 import { translateFormatLabel, translateGroupName } from '../i18n/helpers.ts';
 import type {
   BracketMatch,
   BracketParticipant,
+  FriendRequest,
   MatchFormatTag,
+  PaymentCoverageMode,
+  PaymentMethod,
   PlayerProfile,
   TeamClan,
+  TeamMember,
   TeamRosterMember,
   Tournament,
 } from '../types.ts';
 import { getTeamCheckInSummary } from '../utils/checkin.ts';
+import {
+  applyPercentageDiscount,
+  computeFullTeamFeeAmount,
+  computeTeamMemberShareAmount,
+  formatEntryFeeLabel,
+  formatTeamEntryFeeBreakdown,
+  getModeTeamSize,
+  getPaymentMethodLabel,
+  isFreeEntryFee,
+  parseFeeNumericAmount,
+  resolvePaymentCoverageMode,
+} from '../utils/fees.ts';
+import { OnlinePaymentGatewayBox } from './OnlinePaymentGatewayBox.tsx';
+import type { Sha7nawyConfirmedPayload } from './Sha7nawyCheckoutButton.tsx';
 import { usePlayerLookup, type PlayerLookupState } from '../utils/playerLookup.ts';
 import {
   hasTripleName,
@@ -83,12 +108,16 @@ interface RegisterModalProps {
   tournament: Tournament | null;
   profile: PlayerProfile;
   team: TeamClan;
+  fawaterakConfigured?: boolean;
+  sha7nawyConfigured?: boolean;
   onClose: () => void;
   onGoogleSignIn?: () => Promise<void>;
+  onPaymentConfirmed?: (result: Sha7nawyConfirmedPayload) => void;
   onConfirm: (
     tournamentId: string,
     payload: {
       mode: 'solo' | 'team';
+      paymentCoverage?: PaymentCoverageMode;
       teamName: string;
       members: TeamRosterMember[];
       username: string;
@@ -96,6 +125,10 @@ interface RegisterModalProps {
       email?: string;
       isSelfCaptain?: boolean;
       captainDisplayName?: string;
+      payerName?: string;
+      payerPhone?: string;
+      paymentMethod?: PaymentMethod;
+      discountCode?: string;
     }
   ) => Promise<{ ok: boolean; error?: string } | void>;
 }
@@ -122,11 +155,15 @@ export function RegisterModal({
   tournament,
   profile,
   team,
+  fawaterakConfigured,
+  sha7nawyConfigured,
   onClose,
   onGoogleSignIn,
+  onPaymentConfirmed,
   onConfirm,
 }: RegisterModalProps) {
   const { lang, isAr } = useLanguage();
+  const prefersReduced = useReducedMotion();
   const [teamName, setTeamName] = useState<string>('');
   const [username, setUsername] = useState<string>('');
   const [teammateUsername, setTeammateUsername] = useState<string>('');
@@ -135,7 +172,17 @@ export function RegisterModal({
     { name: '', username: '', role: 'لاعب #3' },
     { name: '', username: '', role: 'لاعب #4' },
   ]);
+  const [payerName, setPayerName] = useState<string>('');
+  const [payerPhone, setPayerPhone] = useState<string>('');
   const [email, setEmail] = useState<string>('');
+  const [discountCodeInput, setDiscountCodeInput] = useState<string>('');
+  const [applyingDiscount, setApplyingDiscount] = useState(false);
+  const [discountError, setDiscountError] = useState<string | null>(null);
+  const [appliedDiscount, setAppliedDiscount] = useState<{
+    code: string;
+    discountPercent: number;
+    note?: string;
+  } | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -165,7 +212,12 @@ export function RegisterModal({
       { name: '', username: '', role: isAr ? 'لاعب #3' : 'Player #3' },
       { name: '', username: '', role: isAr ? 'لاعب #4' : 'Player #4' },
     ]);
+    setPayerName(cleanDisplayName || cleanHandle || '');
+    setPayerPhone(profile.whatsappNumber || profile.phoneOrDiscord || '');
     setEmail(profile.email || '');
+    setDiscountCodeInput('');
+    setDiscountError(null);
+    setAppliedDiscount(null);
     setFormError(null);
     // Only reset form fields when opening a different tournament modal (never wipe user input during 5s background sync)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -233,13 +285,38 @@ export function RegisterModal({
         }
       : captainLookup;
 
+  const isTeamTournament = is2v2 || is4v4;
+  const isFreeTournament = isFreeEntryFee(tournament.entryFee);
+  const effectiveCoverage: PaymentCoverageMode = isTeamTournament ? 'full_team' : 'solo';
+  const teamSize = getModeTeamSize(tournament.modeTag);
+  const perPlayerFeeNumeric = parseFeeNumericAmount(tournament.entryFee);
+  const fullFeeNumeric = computeFullTeamFeeAmount(tournament.entryFee, tournament.modeTag);
+  const basePayAmount = isFreeTournament ? 0 : fullFeeNumeric;
+  const discountSummary =
+    !isFreeTournament && appliedDiscount
+      ? applyPercentageDiscount(basePayAmount, appliedDiscount.discountPercent)
+      : {
+          originalAmount: basePayAmount,
+          discountPercent: 0,
+          discountAmount: 0,
+          finalAmount: basePayAmount,
+        };
+  const effectivePayAmount = discountSummary.finalAmount;
+  const isDiscount100Free = Boolean(appliedDiscount && effectivePayAmount <= 0);
+
   const missingTeamName = !teamName.trim();
   const missingUsername = !username.trim();
-  const missing2v2Mate = is2v2 && !teammateUsername.trim();
+  const has2v2MateInput = Boolean(teammateUsername.trim());
+
+  const missing2v2Mate = is2v2 && !has2v2MateInput;
   const missing4v4Mates = is4v4 && squadMates.some((m) => !(m.username || '').trim());
 
-  const partnerInvalid = is2v2 && !missing2v2Mate && partnerLookup.status === 'invalid';
-  const squadInvalid = is4v4 && squadLookups.some((l) => l.status === 'invalid');
+  const partnerInvalid = is2v2 && (!has2v2MateInput || partnerLookup.status === 'invalid');
+  const squadInvalid =
+    is4v4 &&
+    squadMates.some(
+      (m, idx) => !(m.username || '').trim() || squadLookups[idx].status === 'invalid'
+    );
 
   const canonicalKey = (raw: string, lookup: PlayerLookupState) =>
     (lookup.status === 'valid' && lookup.user ? lookup.user.handle : raw)
@@ -296,124 +373,95 @@ export function RegisterModal({
     return list;
   };
 
-  const handleSubmit = async () => {
-    setFormError(null);
-
+  const validateRegistrationFields = (): string | null => {
     if (alreadyRegistered) {
-      setFormError(
-        isAr
-          ? 'أنت مسجل بالفعل في هذه البطولة (يُسمح بالتسجيل مرة واحدة فقط).'
-          : 'You are already registered in this tournament (once only).'
-      );
-      return;
+      return isAr
+        ? 'أنت مسجل بالفعل في هذه البطولة (يُسمح بالتسجيل مرة واحدة فقط).'
+        : 'You are already registered in this tournament (once only).';
     }
     if (isClosed) {
-      setFormError(
-        isAr
-          ? 'التسجيل مغلق حالياً من الإدارة — يجب فتح التسجيل من لوحة التحكم أولاً.'
-          : 'Registration is currently closed by Admin.'
-      );
-      return;
+      return isAr
+        ? 'التسجيل مغلق حالياً من الإدارة — يجب فتح التسجيل من لوحة التحكم أولاً.'
+        : 'Registration is currently closed by Admin.';
     }
     if (isFull) {
-      setFormError(
-        isAr
-          ? 'اكتمل العدد الأقصى للمشاركين في هذه البطولة.'
-          : 'Tournament slots are completely full.'
-      );
-      return;
+      return isAr
+        ? 'اكتمل العدد الأقصى للمشاركين في هذه البطولة.'
+        : 'Tournament slots are completely full.';
     }
     if (missingTeamName) {
-      setFormError(
-        isAr
-          ? tournament.modeTag === '1v1'
-            ? 'يرجى كتابة اسمك أو اسم الفريق المشارك.'
-            : 'يرجى كتابة اسم الفريق قبل تأكيد التسجيل.'
-          : 'Please enter a team/player name before confirming.'
-      );
-      return;
+      return isAr
+        ? tournament.modeTag === '1v1'
+          ? 'يرجى كتابة اسمك أو اسم الفريق المشارك.'
+          : 'يرجى كتابة اسم الفريق قبل تأكيد التسجيل.'
+        : 'Please enter a team/player name before confirming.';
     }
     if (missingUsername || isPlaceholderArenaValue(username) || enteredCaptainKey.length < 2) {
-      setFormError(
-        isAr
-          ? 'يرجى إدخال اليوزر نيم أو ID صحيح خاص بك (حرفان على الأقل).'
-          : 'Please enter a valid username or Player ID (at least 2 characters).'
-      );
-      return;
+      return isAr
+        ? 'يرجى إدخال اليوزر نيم أو ID صحيح خاص بك (حرفان على الأقل).'
+        : 'Please enter a valid username or Player ID (at least 2 characters).';
     }
     if (!isCaptainSelfEntry && captainLookup.status === 'invalid') {
-      setFormError(
-        isAr
-          ? 'معرف القائد غير مسجل — استخدم اليوزر نيم الخاص بحسابك أو احفظه من «ملفي وفريقي».'
-          : 'Captain ID is not registered — use your own account username or save it in Profile & Team.'
-      );
-      return;
+      return isAr
+        ? 'معرف القائد غير مسجل — استخدم اليوزر نيم الخاص بحسابك أو احفظه من «ملفي وفريقي».'
+        : 'Captain ID is not registered — use your own account username or save it in Profile & Team.';
     }
     if (missing2v2Mate) {
-      setFormError(
-        isAr
-          ? 'في بطولات 2v2 يجب إدخال اليوزر نيم أو ID اللاعب المرافق معك.'
-          : 'In 2v2 tournaments you must enter your teammate username or Player ID.'
-      );
-      return;
+      return isAr
+        ? 'في بطولات 2v2 لا يمكن الدخول منفرداً — يجب إدخال اليوزر نيم أو ID للاعب مسجل معك.'
+        : 'In 2v2 tournaments you cannot enter solo — enter your registered teammate username/ID.';
     }
     if (is2v2 && (partnerLookup.status === 'checking' || captainLookup.status === 'checking')) {
-      setFormError(
-        isAr
-          ? 'جاري التحقق من معرفات اللاعبين... حاول مرة أخرى بعد لحظة.'
-          : 'Verifying player IDs... please try again in a moment.'
-      );
-      return;
+      return isAr
+        ? 'جاري التحقق من معرفات اللاعبين... حاول مرة أخرى بعد لحظة.'
+        : 'Verifying player IDs... please try again in a moment.';
     }
-    if (partnerInvalid) {
-      setFormError(
-        isAr
-          ? 'اللاعب المرافق غير مسجل في المنصة — يجب إدخال يوزر نيم أو ID صحيح للاعب مسجل.'
-          : 'Teammate is not registered on the platform — enter a valid registered username or Player ID.'
-      );
-      return;
+    if (is2v2 && (partnerInvalid || partnerLookup.status !== 'valid')) {
+      return isAr
+        ? 'ممنوع الدخول مع لاعب عشوائي أو غير مسجل — يجب اختيار شريك مسجل في المنصة (من أصدقائك أو بكتابة اليوزر نيم / ID المسجل).'
+        : 'Random/unregistered teammates are not allowed — pick a verified registered player.';
     }
     if (missing4v4Mates) {
-      setFormError(
-        isAr
-          ? 'في بطولات 4v4 يجب إدخال اليوزر نيم أو ID لجميع اللاعبين الثلاثة.'
-          : 'In 4v4 tournaments you must enter usernames or IDs for all 3 teammates.'
-      );
-      return;
+      return isAr
+        ? 'في بطولات 4v4 لا يمكن الدخول منفرداً — يجب إدخال اليوزر نيم أو ID لجميع اللاعبين الثلاثة المسجلين.'
+        : 'In 4v4 tournaments you cannot enter solo — enter registered usernames/IDs for all 3 teammates.';
     }
-    if (is4v4 && squadLookups.some((l) => l.status === 'checking')) {
-      setFormError(
-        isAr
-          ? 'جاري التحقق من معرفات لاعبي الفريق... حاول بعد لحظة.'
-          : 'Verifying squad IDs... please try again in a moment.'
-      );
-      return;
+    if (
+      is4v4 &&
+      squadMates.some((m, i) => Boolean((m.username || '').trim()) && squadLookups[i]?.status === 'checking')
+    ) {
+      return isAr
+        ? 'جاري التحقق من معرفات لاعبي الفريق... حاول بعد لحظة.'
+        : 'Verifying squad IDs... please try again in a moment.';
     }
-    if (squadInvalid) {
-      setFormError(
-        isAr
-          ? 'أحد لاعبي الفريق غير مسجل في المنصة — أدخل يوزر نيم أو ID صحيح لكل لاعب.'
-          : 'One or more teammates are not registered — enter valid registered IDs.'
-      );
-      return;
+    if (is4v4 && (squadInvalid || squadLookups.some((l) => l.status !== 'valid'))) {
+      return isAr
+        ? 'ممنوع الدخول مع لاعب عشوائي أو غير مسجل — يجب أن يكون جميع اللاعبين الثلاثة مسجلين في المنصة.'
+        : 'Random/unregistered teammates are not allowed — all 3 teammates must be registered.';
     }
     if (hasDuplicateTeammateHandle) {
-      setFormError(
-        isAr
-          ? 'لا يمكن تكرار نفس اليوزر نيم داخل نفس الفريق — أدخل لاعباً مختلفاً.'
-          : 'Duplicate username detected within your team — each player must be unique.'
-      );
-      return;
+      return isAr
+        ? 'لا يمكن تكرار نفس اليوزر نيم داخل نفس الفريق — أدخل لاعباً مختلفاً.'
+        : 'Duplicate username detected within your team — each player must be unique.';
     }
     if (invalidEmail) {
-      setFormError(
-        isAr ? 'يرجى إدخال صيغة بريد إلكتروني صحيحة.' : 'Please enter a valid email address.'
-      );
+      return isAr ? 'يرجى إدخال صيغة بريد إلكتروني صحيحة.' : 'Please enter a valid email address.';
+    }
+    return null;
+  };
+
+  const handleSubmit = async () => {
+    setFormError(null);
+    const validationError = validateRegistrationFields();
+    if (validationError) {
+      setFormError(validationError);
       return;
     }
 
     setSubmitting(true);
     try {
+      const rosterPayload = buildRosterPayload();
+      const effectiveMode: 'solo' | 'team' = rosterPayload.length > 1 ? 'team' : mode;
       const captainHandle = captainEffectiveStatus.user?.handle || username.trim().replace(/^@+/, '');
       const partnerHandle = partnerLookup.user?.handle || teammateUsername.trim().replace(/^@+/, '');
       const captainDisplay =
@@ -421,22 +469,69 @@ export function RegisterModal({
         (profile.displayName && profile.displayName !== 'لاعب ضيف'
           ? profile.displayName
           : captainHandle);
+      const resolvedPayerName = payerName.trim() || captainDisplay;
+      const resolvedPayerPhone = payerPhone.trim() || profile.whatsappNumber || profile.phoneOrDiscord || undefined;
+      const cleanDiscountCode = appliedDiscount?.code || '';
 
       const res = await onConfirm(tournament.id, {
-        mode,
+        mode: effectiveMode,
+        paymentCoverage: effectiveCoverage,
         teamName: teamName.trim(),
-        members: buildRosterPayload(),
+        members: rosterPayload,
         username: captainHandle,
-        teammateUsername: is2v2 ? partnerHandle : undefined,
+        teammateUsername: is2v2 && has2v2MateInput ? partnerHandle : undefined,
         email: trimmedEmail || undefined,
         isSelfCaptain: isCaptainSelfEntry,
         captainDisplayName: captainDisplay,
+        payerName: resolvedPayerName,
+        payerPhone: resolvedPayerPhone,
+        paymentMethod:
+          isFreeTournament || isDiscount100Free ? 'free' : 'fawaterak',
+        discountCode: !isFreeTournament && cleanDiscountCode ? cleanDiscountCode : undefined,
       });
       if (res && !res.ok && res.error) {
         setFormError(res.error);
       }
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleApplyDiscountCode = async () => {
+    const raw = discountCodeInput.trim();
+    if (!raw || !tournament) {
+      setDiscountError(isAr ? 'أدخل كود الخصم أولاً.' : 'Enter a discount code first.');
+      return;
+    }
+    setDiscountError(null);
+    setApplyingDiscount(true);
+    try {
+      const res = await fetch('/api/discount-codes/validate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          code: raw,
+          tournamentId: tournament.id,
+          paymentCoverage: effectiveCoverage,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok) {
+        setAppliedDiscount(null);
+        setDiscountError(data?.error || (isAr ? 'كود الخصم غير صالح.' : 'Invalid discount code.'));
+        return;
+      }
+      setAppliedDiscount({
+        code: String(data.code),
+        discountPercent: Number(data.discountPercent),
+        note: data.note,
+      });
+      setDiscountCodeInput(String(data.code));
+      setFormError(null);
+    } catch {
+      setDiscountError(isAr ? 'تعذر التحقق من الكود الآن.' : 'Unable to validate discount code.');
+    } finally {
+      setApplyingDiscount(false);
     }
   };
 
@@ -452,12 +547,24 @@ export function RegisterModal({
   };
 
   return (
-    <div
+    <motion.div
+      initial={prefersReduced ? false : { opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={prefersReduced ? undefined : { opacity: 0 }}
+      transition={{ duration: 0.16 }}
       className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
+      onClick={onClose}
     >
-      <div className="w-full sm:max-w-lg bg-[#0E1222] border border-white/15 rounded-t-3xl sm:rounded-2xl p-6 shadow-2xl max-h-[90vh] overflow-y-auto relative">
+      <motion.div
+        initial={prefersReduced ? false : { opacity: 0, scale: 0.95, y: 16 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        exit={prefersReduced ? undefined : { opacity: 0, scale: 0.96, y: 12 }}
+        transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+        className="w-full sm:max-w-lg bg-[#0E1222] border border-white/15 rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] shadow-2xl max-h-[90dvh] overflow-y-auto relative"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="h-1 arena-gradient-bar rounded-full -mt-2 mb-4" />
         <div className="w-10 h-1 bg-white/20 rounded-full mx-auto mb-4 sm:hidden" />
         <div className="flex items-start justify-between gap-4 mb-4">
@@ -488,6 +595,15 @@ export function RegisterModal({
           <span aria-hidden="true">·</span>
           <span className="text-[#D4FF00] font-semibold">
             {isAr ? 'الجائزة:' : 'Prize:'} {tournament.prizePool}
+          </span>
+          <span aria-hidden="true">·</span>
+          <span
+            className={`font-bold ${
+              isFreeEntryFee(tournament.entryFee) ? 'text-emerald-300' : 'text-amber-300'
+            }`}
+          >
+            {isAr ? 'الاشتراك:' : 'Fee:'}{' '}
+            {formatTeamEntryFeeBreakdown(tournament.entryFee, tournament.modeTag, isAr)}
           </span>
         </div>
 
@@ -601,13 +717,37 @@ export function RegisterModal({
             />
           </div>
 
-          {/* 2v2: STRICTLY 1 Required Teammate */}
+          {/* Guaranteed Full-Team Payment Notice (No One-by-One Split) */}
+          {isTeamTournament && !isFreeTournament && (
+            <div className="bg-[#070811] border border-[#D4FF00]/45 rounded-xl p-3 space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-extrabold text-[#D4FF00] flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4 shrink-0" />
+                  <span>
+                    {isAr
+                      ? 'الدفع الموحد للفريق بالكامل دفعة واحدة'
+                      : 'Guaranteed Full-Team Upfront Payment'}
+                  </span>
+                </span>
+                <span className="font-mono-num text-xs font-black px-2.5 py-0.5 rounded-lg bg-[#D4FF00]/15 border border-[#D4FF00]/40 text-[#D4FF00]">
+                  {fullFeeNumeric} {isAr ? 'ج.م للفريق' : 'EGP / Team'}
+                </span>
+              </div>
+              {perPlayerFeeNumeric > 0 && teamSize > 1 && (
+                <p className="text-[11px] text-slate-300">
+                  {isAr
+                    ? `اشتراك الفرد ${perPlayerFeeNumeric} ج.م × ${teamSize} لاعبين = ${fullFeeNumeric} ج.م إجمالي الفريق`
+                    : `${perPlayerFeeNumeric} EGP per player × ${teamSize} players = ${fullFeeNumeric} EGP team total`}
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* 2v2: Teammate */}
           {is2v2 && (
             <div className="bg-[#070811] border border-[#06B6D4]/35 rounded-xl p-3.5 space-y-2">
               <label className="block text-xs text-[#22D3EE] font-bold">
-                {isAr
-                  ? 'اللاعب المرافق معك (اللاعب #2 — مطلوب لاعب واحد فقط لـ 2v2)'
-                  : 'Your Teammate — Player #2 (Exactly 1 Partner Required for 2v2)'}
+                {isAr ? 'اللاعب المرافق (#2 — مسجل في المنصة)' : 'Teammate — Player #2 (Registered)'}
               </label>
               <input
                 type="text"
@@ -618,8 +758,8 @@ export function RegisterModal({
                 }}
                 placeholder={
                   isAr
-                    ? 'أدخل اليوزر نيم أو ID الصحيح للاعب الثاني (مثال: ARENA-1234)'
-                    : "Enter partner's registered @username or Player ID"
+                    ? 'أدخل اليوزر نيم أو ID للاعب مسجل'
+                    : "Partner's @username or Player ID"
                 }
                 className={`w-full min-h-[44px] bg-[#0E1222] border rounded-xl px-3.5 text-sm text-white font-mono-num focus:outline-none ${
                   partnerLookup.status === 'valid'
@@ -629,7 +769,15 @@ export function RegisterModal({
                     : 'border-[#06B6D4]/45 focus:border-[#D4FF00]'
                 }`}
               />
-              <PlayerLookupBadge lookup={partnerLookup} isAr={isAr} />
+              <PlayerLookupBadge
+                lookup={partnerLookup}
+                isAr={isAr}
+                notFoundText={
+                  isAr
+                    ? 'غير مسجل — ممنوع الدخول مع لاعب عشوائي، أدخل لاعب مسجل'
+                    : 'Not registered — random players are not allowed'
+                }
+              />
               {savedFriends.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1.5 pt-1">
                   <span className="text-[11px] text-slate-400">
@@ -658,7 +806,7 @@ export function RegisterModal({
             </div>
           )}
 
-          {/* 4v4: STRICTLY 3 Required Teammates (4 players total) */}
+          {/* 4v4: 3 Teammates */}
           {is4v4 && (
             <div className="bg-[#070811] border border-[#06B6D4]/35 rounded-xl p-3.5 space-y-3">
               <div className="flex items-center justify-between gap-2">
@@ -666,8 +814,8 @@ export function RegisterModal({
                   <Users className="w-3.5 h-3.5" />
                   <span>
                     {isAr
-                      ? 'اللاعبون الثلاثة معك (مطلوب 3 لاعبين لاكتمال فريق 4v4)'
-                      : '3 Required Teammates (Total 4 Players for 4v4)'}
+                      ? 'اللاعبون الثلاثة معك (مطلوب 3 لاعبين مسجلين دائماً لـ 4v4)'
+                      : '3 Required Registered Teammates (Total 4 Players for 4v4)'}
                   </span>
                 </span>
               </div>
@@ -745,7 +893,15 @@ export function RegisterModal({
                           />
                         </div>
                       </div>
-                      <PlayerLookupBadge lookup={mateLookup} isAr={isAr} />
+                      <PlayerLookupBadge
+                        lookup={mateLookup}
+                        isAr={isAr}
+                        notFoundText={
+                          isAr
+                            ? 'غير مسجل — ممنوع الدخول مع لاعب عشوائي، أدخل لاعب مسجل'
+                            : 'Not registered — random players are not allowed'
+                        }
+                      />
                     </div>
                   );
                 })}
@@ -782,34 +938,231 @@ export function RegisterModal({
               placeholder="name@gmail.com"
               className="w-full min-h-[44px] bg-[#070811] border border-white/15 rounded-xl px-3.5 text-sm text-white font-mono-num focus:outline-none focus:border-[#22D3EE] text-left"
             />
-            {invalidEmail ? (
+            {invalidEmail && (
               <p className="text-[11px] text-rose-400 mt-1">
                 {isAr ? 'يرجى إدخال صيغة بريد إلكتروني صحيحة.' : 'Please enter a valid email address.'}
-              </p>
-            ) : (
-              <p className="text-[11px] text-slate-400 mt-1">
-                {isAr
-                  ? 'تُرسل إليك رسالة تحتوي على مجموعتك وموعد كل مباراة فور تحديدها من الإدارة.'
-                  : 'You will receive an email with your assigned group and match times once set by Admin.'}
               </p>
             )}
           </div>
 
-          <div className="bg-[#070811] border border-white/[0.08] rounded-xl p-3.5 space-y-1.5 text-xs">
-            <div className="flex justify-between gap-2">
-              <span className="text-slate-400">
-                {isAr ? 'توزيع المجموعات:' : 'Group Placement:'}
-              </span>
-              <span className="text-slate-200 text-end">
-                {isAr ? 'عشوائي ضمن 8 مجموعات (4 فرق/مجموعة)' : 'Random within 8 Groups (4 Teams each)'}
-              </span>
+          {/* Entry Fee & Payment Method Selection */}
+          <div
+            className={`rounded-xl border p-3.5 space-y-3 ${
+              isFreeEntryFee(tournament.entryFee)
+                ? 'bg-emerald-500/[0.06] border-emerald-500/30'
+                : 'bg-amber-500/[0.06] border-amber-500/35'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-bold text-white flex items-center gap-1.5">
+                  <Ticket
+                    className={`w-4 h-4 ${
+                      isFreeTournament ? 'text-emerald-400' : 'text-amber-400'
+                    }`}
+                  />
+                  <span>
+                    {isTeamTournament && !isFreeTournament
+                      ? isAr
+                        ? `المطلوب دفعه الآن (إجمالي ${teamSize} لاعبين)`
+                        : `Amount Due Now (${teamSize} Players Total)`
+                      : isAr
+                      ? 'المطلوب دفعه الآن'
+                      : 'Amount Due Now'}
+                  </span>
+                </span>
+                <div className="flex items-center gap-2 font-mono-num font-extrabold text-sm">
+                  {appliedDiscount && !isFreeTournament && (
+                    <span className="text-xs line-through text-slate-400">
+                      {basePayAmount} ج.م
+                    </span>
+                  )}
+                  <span
+                    className={
+                      isFreeTournament || isDiscount100Free ? 'text-emerald-300' : 'text-amber-300'
+                    }
+                  >
+                    {isFreeTournament
+                      ? formatEntryFeeLabel(tournament.entryFee, isAr)
+                      : isDiscount100Free
+                      ? isAr
+                        ? '0 ج.م (خصم 100%)'
+                        : '0 EGP (100% Off)'
+                      : `${effectivePayAmount} ج.م`}
+                  </span>
+                </div>
             </div>
-            <div className="flex justify-between gap-2">
-              <span className="text-slate-400">{isAr ? 'سياسة التسجيل:' : 'Registration Policy:'}</span>
-              <span className="text-[#F472B6] font-semibold">
-                {isAr ? 'مرة واحدة فقط لكل لاعب' : 'Once Only Per Player'}
-              </span>
-            </div>
+
+            {tournament.feePaymentNote && (
+              <p className="text-[11px] text-slate-200 leading-relaxed bg-[#070811]/70 border border-white/10 rounded-lg px-3 py-2">
+                {tournament.feePaymentNote}
+              </p>
+            )}
+
+            {!isFreeTournament && (
+              <div className="space-y-3 pt-1">
+                {/* Admin Discount Code Input */}
+                <div className="rounded-xl bg-[#070811] border border-[#D4FF00]/30 p-3 space-y-2">
+                  <label
+                    htmlFor="reg-discount-code"
+                    className="block text-[11px] font-bold text-[#D4FF00]"
+                  >
+                    {isAr ? 'لديك كود خصم من الإدارة؟ (اختياري)' : 'Have an Admin Discount Code? (Optional)'}
+                  </label>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      id="reg-discount-code"
+                      type="text"
+                      dir="ltr"
+                      value={discountCodeInput}
+                      onChange={(e) => {
+                        setDiscountCodeInput(e.target.value.toUpperCase());
+                        setDiscountError(null);
+                        if (appliedDiscount && e.target.value.trim().toUpperCase() !== appliedDiscount.code) {
+                          setAppliedDiscount(null);
+                        }
+                      }}
+                      placeholder={isAr ? 'مثال: ARENA-25-A1B2' : 'e.g. ARENA-25-A1B2'}
+                      className="flex-1 min-h-[38px] bg-[#0E1222] border border-white/15 rounded-lg px-3 text-xs text-white font-mono-num text-left uppercase placeholder:text-slate-500 focus:outline-none focus:border-[#D4FF00]"
+                    />
+                    {appliedDiscount ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAppliedDiscount(null);
+                          setDiscountCodeInput('');
+                          setDiscountError(null);
+                        }}
+                        className="min-h-[38px] px-3.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-bold text-slate-200 shrink-0"
+                      >
+                        {isAr ? 'إزالة الخصم' : 'Remove'}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={applyingDiscount || !discountCodeInput.trim()}
+                        onClick={handleApplyDiscountCode}
+                        className="min-h-[38px] px-4 rounded-lg bg-[#D4FF00] hover:bg-[#E2FF4D] disabled:opacity-50 text-[#070811] text-xs font-black whitespace-nowrap shrink-0"
+                      >
+                        {applyingDiscount
+                          ? isAr
+                            ? 'جاري التحقق...'
+                            : 'Checking...'
+                          : isAr
+                          ? 'تطبيق الخصم'
+                          : 'Apply Code'}
+                      </button>
+                    )}
+                  </div>
+                  {appliedDiscount && (
+                    <div className="rounded-lg bg-emerald-500/15 border border-emerald-500/40 px-3 py-2 text-[11px] font-bold text-emerald-200 flex items-center justify-between gap-2">
+                      <span>
+                        {isAr
+                          ? `تم تطبيق كود ${appliedDiscount.code} — خصم ${appliedDiscount.discountPercent}% (${discountSummary.discountAmount} ج.م)`
+                          : `Applied ${appliedDiscount.code} — ${appliedDiscount.discountPercent}% OFF`}
+                      </span>
+                      <span className="font-mono-num text-white">
+                        {effectivePayAmount} ج.م
+                      </span>
+                    </div>
+                  )}
+                  {discountError && (
+                    <p className="text-[11px] text-rose-400 font-semibold">{discountError}</p>
+                  )}
+                </div>
+
+                {isDiscount100Free ? (
+                  <div className="rounded-xl bg-emerald-500/15 border border-emerald-500/45 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="text-xs text-emerald-200 font-bold">
+                      {isAr
+                        ? 'الخصم 100% — الاشتراك أصبح مجانياً بالكامل! اضغط الزر للتأكيد فوراً.'
+                        : '100% discount applied — entry is completely free!'}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={handleSubmit}
+                      className="min-h-[40px] px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-[#070811] text-xs font-black whitespace-nowrap shrink-0"
+                    >
+                      {isAr ? 'تأكيد التسجيل مجاناً الآن ✓' : 'Confirm Free Entry ✓'}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="block text-[11px] font-semibold text-slate-300 flex items-center gap-1.5">
+                        <Wallet className="w-3.5 h-3.5 text-[#22D3EE]" />
+                        <span>
+                          {isAr ? 'اختر بوابة الدفع الإلكتروني:' : 'Select Online Payment Gateway:'}
+                        </span>
+                      </label>
+                    </div>
+
+                    <OnlinePaymentGatewayBox
+                      amountNumeric={effectivePayAmount || 100}
+                      sha7nawyConfigured={Boolean(sha7nawyConfigured)}
+                      fawaterakConfigured={Boolean(fawaterakConfigured)}
+                      discountCode={appliedDiscount?.code}
+                      customerName={
+                        payerName.trim() ||
+                        teamName.trim() ||
+                        (profile.displayName && profile.displayName !== 'لاعب ضيف'
+                          ? profile.displayName
+                          : username.trim())
+                      }
+                      payerName={
+                        payerName.trim() ||
+                        (profile.displayName && profile.displayName !== 'لاعب ضيف'
+                          ? profile.displayName
+                          : username.trim())
+                      }
+                      payerPhone={
+                        payerPhone.trim() || profile.whatsappNumber || profile.phoneOrDiscord || ''
+                      }
+                      email={trimmedEmail || profile.email || undefined}
+                      tournamentTitle={tournament.title}
+                      tournamentId={tournament.id}
+                      uid={profile.id}
+                      isAr={isAr}
+                      registrationPayload={{
+                        mode: buildRosterPayload().length > 1 ? 'team' : mode,
+                        paymentCoverage: effectiveCoverage,
+                        teamName: teamName.trim(),
+                        members: buildRosterPayload(),
+                        username:
+                          captainEffectiveStatus.user?.handle ||
+                          username.trim().replace(/^@+/, ''),
+                        teammateUsername:
+                          is2v2 && has2v2MateInput
+                            ? partnerLookup.user?.handle ||
+                              teammateUsername.trim().replace(/^@+/, '')
+                            : undefined,
+                        captainDisplayName:
+                          captainEffectiveStatus.user?.displayName ||
+                          (profile.displayName && profile.displayName !== 'لاعب ضيف'
+                            ? profile.displayName
+                            : username.trim().replace(/^@+/, '')),
+                        payerName: payerName.trim() || undefined,
+                        payerPhone: payerPhone.trim() || undefined,
+                        discountCode: appliedDiscount?.code,
+                      }}
+                      onBeforeCreate={() => {
+                        const err = validateRegistrationFields();
+                        if (err) setFormError(err);
+                        return err;
+                      }}
+                      onPaymentConfirmed={onPaymentConfirmed}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400 px-1">
+            <span>{isAr ? 'توزيع عشوائي في المجموعات' : 'Random Group Placement'}</span>
+            <span className="text-[#F472B6] font-semibold">
+              {isAr ? 'تسجيل مرة واحدة لكل لاعب' : 'Once Per Player'}
+            </span>
           </div>
 
           {formError && (
@@ -824,53 +1177,61 @@ export function RegisterModal({
         </div>
 
         <div className="mt-6 flex items-center gap-3">
-          <button
-            type="button"
-            disabled={submitting}
-            onClick={handleSubmit}
-            className={`flex-1 min-h-[48px] rounded-xl font-extrabold text-sm flex items-center justify-center gap-2 transition-colors ${
-              isClosed || isFull || alreadyRegistered
-                ? 'bg-slate-800 hover:bg-slate-700 text-slate-200'
-                : 'bg-[#D4FF00] hover:bg-[#E2FF4D] disabled:opacity-60 text-[#070811]'
-            }`}
-          >
-            {submitting ? (
-              <Loader2 className="w-4 h-4 animate-spin" />
-            ) : (
-              <Check className="w-4 h-4" />
-            )}
-            <span>
-              {isClosed
-                ? isAr
-                  ? 'التسجيل مغلق من الليدر'
-                  : 'Registration Closed'
-                : isFull
-                ? isAr
-                  ? 'اكتمل عدد المقاعد'
-                  : 'Tournament Full'
-                : alreadyRegistered
-                ? isAr
-                  ? 'مسجل بالفعل (مرة واحدة فقط)'
-                  : 'Already Registered (Once Only)'
-                : submitting
-                ? isAr
-                  ? 'جاري تسجيل الفريق...'
-                  : 'Registering Team...'
-                : isAr
-                ? 'تأكيد تسجيل الفريق وإدراجه في مجموعة'
-                : 'Confirm Team Registration'}
-            </span>
-          </button>
+          {(isFreeEntryFee(tournament.entryFee) || isDiscount100Free) && (
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={handleSubmit}
+              className={`flex-1 min-h-[48px] rounded-xl font-extrabold text-sm flex items-center justify-center gap-2 transition-colors ${
+                isClosed || isFull || alreadyRegistered
+                  ? 'bg-slate-800 hover:bg-slate-700 text-slate-200'
+                  : 'bg-[#D4FF00] hover:bg-[#E2FF4D] disabled:opacity-60 text-[#070811]'
+              }`}
+            >
+              {submitting ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Check className="w-4 h-4" />
+              )}
+              <span>
+                {isClosed
+                  ? isAr
+                    ? 'التسجيل مغلق من الليدر'
+                    : 'Registration Closed'
+                  : isFull
+                  ? isAr
+                    ? 'اكتمل عدد المقاعد'
+                    : 'Tournament Full'
+                  : alreadyRegistered
+                  ? isAr
+                    ? 'مسجل بالفعل (مرة واحدة فقط)'
+                    : 'Already Registered (Once Only)'
+                  : submitting
+                  ? isAr
+                    ? 'جاري تسجيل الفريق...'
+                    : 'Registering Team...'
+                  : isAr
+                  ? 'تأكيد تسجيل الفريق وإدراجه في مجموعة'
+                  : 'Confirm Team Registration'}
+              </span>
+            </button>
+          )}
           <button
             type="button"
             onClick={onClose}
             className="min-h-[48px] px-5 rounded-xl border border-white/10 text-slate-300 hover:text-white text-sm font-medium transition-colors"
           >
-            {isAr ? 'إلغاء' : 'Cancel'}
+            {!isFreeEntryFee(tournament.entryFee) && !isDiscount100Free
+              ? isAr
+                ? 'إغلاق'
+                : 'Close'
+              : isAr
+              ? 'إلغاء'
+              : 'Cancel'}
           </button>
         </div>
-      </div>
-    </div>
+      </motion.div>
+    </motion.div>
   );
 }
 
@@ -896,6 +1257,7 @@ export function ScreenshotModal({
   onSubmit,
 }: ScreenshotModalProps) {
   const { isAr } = useLanguage();
+  const prefersReduced = useReducedMotion();
   const [winnerId, setWinnerId] = useState<string>(match?.participantA?.id || '');
   const [scoreA, setScoreA] = useState<number>(2);
   const [scoreB, setScoreB] = useState<number>(1);
@@ -951,12 +1313,24 @@ export function ScreenshotModal({
   };
 
   return (
-    <div
+    <motion.div
+      initial={prefersReduced ? false : { opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={prefersReduced ? undefined : { opacity: 0 }}
+      transition={{ duration: 0.16 }}
       className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
+      onClick={onClose}
     >
-      <div className="w-full sm:max-w-lg bg-[#0E1222] border border-white/15 rounded-t-3xl sm:rounded-2xl p-6 shadow-2xl max-h-[90vh] overflow-y-auto">
+      <motion.div
+        initial={prefersReduced ? false : { opacity: 0, scale: 0.95, y: 16 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        exit={prefersReduced ? undefined : { opacity: 0, scale: 0.96, y: 12 }}
+        transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+        className="w-full sm:max-w-lg bg-[#0E1222] border border-white/15 rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] shadow-2xl max-h-[90dvh] overflow-y-auto"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="h-1 arena-gradient-bar rounded-full -mt-2 mb-4" />
         <div className="w-10 h-1 bg-white/20 rounded-full mx-auto mb-4 sm:hidden" />
         <div className="flex items-start justify-between gap-4 mb-4">
@@ -1108,8 +1482,8 @@ export function ScreenshotModal({
             {isAr ? 'إلغاء' : 'Cancel'}
           </button>
         </div>
-      </div>
-    </div>
+      </motion.div>
+    </motion.div>
   );
 }
 
@@ -1122,6 +1496,7 @@ interface UsernamePromptModalProps {
   initialUsername?: string;
   initialWhatsapp?: string;
   initialEmail?: string;
+  onClose?: () => void;
   onGoogleSignIn: () => Promise<void>;
   onSubmitUsername: (payload: {
     displayName: string;
@@ -1140,10 +1515,13 @@ export function UsernamePromptModal({
   initialUsername = '',
   initialWhatsapp = '',
   initialEmail = '',
+  onClose,
   onGoogleSignIn,
   onSubmitUsername,
 }: UsernamePromptModalProps) {
   const { isAr } = useLanguage();
+  const prefersReduced = useReducedMotion();
+  const inAppWebView = isInAppBrowser();
   const [fullNameInput, setFullNameInput] = useState(initialDisplayName);
   const [usernameInput, setUsernameInput] = useState(initialUsername);
   const [whatsappInput, setWhatsappInput] = useState(initialWhatsapp);
@@ -1161,8 +1539,6 @@ export function UsernamePromptModal({
       setErrorMsg(null);
     }
   }, [open, initialDisplayName, initialUsername, initialWhatsapp, initialEmail, isSignedIn]);
-
-  if (!open) return null;
 
   const trimmedFullName = fullNameInput.trim().replace(/\s+/g, ' ');
   const trimmedUsername = usernameInput.trim().replace(/^@+/, '');
@@ -1234,62 +1610,104 @@ export function UsernamePromptModal({
     }
   };
 
+  const canDismiss = !isSignedIn && Boolean(onClose) && !signingIn;
+
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/85 backdrop-blur-md p-0 sm:p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="username-prompt-title"
-    >
-      <div className="w-full sm:max-w-lg bg-[#0E1222] border border-white/15 rounded-t-3xl sm:rounded-2xl p-6 shadow-2xl space-y-4 max-h-[92vh] overflow-y-auto relative">
-        <div className="h-1.5 arena-gradient-bar -mx-6 -mt-6 mb-4" />
+    <AnimatePresence>
+      {open && (
+        <motion.div
+          key="username-prompt-backdrop"
+          initial={prefersReduced ? false : { opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={prefersReduced ? undefined : { opacity: 0 }}
+          transition={{ duration: 0.16 }}
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/85 backdrop-blur-md p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="username-prompt-title"
+          onClick={() => {
+            if (canDismiss) onClose?.();
+          }}
+        >
+          <motion.div
+            initial={prefersReduced ? false : { opacity: 0, scale: 0.95, y: 16 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={prefersReduced ? undefined : { opacity: 0, scale: 0.96, y: 12 }}
+            transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+            className="w-full sm:max-w-lg bg-[#0E1222] border border-white/15 rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] shadow-2xl space-y-4 max-h-[92dvh] overflow-y-auto relative"
+            onClick={(e) => e.stopPropagation()}
+          >
+        <div className="h-1.5 arena-gradient-bar -mx-5 sm:-mx-6 -mt-5 sm:-mt-6 mb-4" />
         <div className="w-10 h-1 bg-white/20 rounded-full mx-auto sm:hidden" />
 
         <div className="flex items-start justify-between gap-3">
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 min-w-0">
             <img
               src="/assets/aistudio/Gemini_Generated_Image_c646y6c646y6c646_31bc66c8.jpeg"
               alt="Arena Pro"
               referrerPolicy="no-referrer"
-              className="w-12 h-12 rounded-xl object-cover border border-white/15 shrink-0"
+              className="w-11 h-11 sm:w-12 sm:h-12 rounded-xl object-cover border border-white/15 shrink-0"
             />
-            <div>
+            <div className="min-w-0">
               <p className="text-[11px] font-bold text-[#22D3EE] mb-0.5">
                 {isSignedIn
                   ? isAr
                     ? `تم تسجيل الدخول بـ Google · ${displayName}`
                     : `Signed in with Google · ${displayName}`
                   : isAr
-                  ? 'أهلاً بك في أرينا برو · تسجيل الدخول مطلوب'
-                  : 'Welcome to Arena Pro · Sign-In Required'}
+                  ? 'أهلاً بك في أرينا برو'
+                  : 'Welcome to Arena Pro'}
               </p>
-              <h3 id="username-prompt-title" className="text-lg font-extrabold text-white">
+            <h3 id="username-prompt-title" className="text-base sm:text-lg font-extrabold text-white">
                 {!isSignedIn
                   ? isAr
-                    ? 'سجّل الدخول بحساب Google للمتابعة'
-                    : 'Sign in with Google to Continue'
+                    ? 'سجّل الدخول بـ Google أو تصفح كزائر'
+                    : 'Sign in with Google or Browse as Guest'
                   : checkingProfile
                   ? isAr
                     ? 'جاري التحقق من بيانات حسابك...'
                     : 'Checking your account profile...'
                   : isAr
-                  ? 'إكمال بياناتك لأول مرة فقط'
-                  : 'Complete Your First-Time Profile'}
+                  ? 'أكمل اسمك ورقم الواتساب للدخول'
+                  : 'Enter Your Name & WhatsApp to Continue'}
               </h3>
             </div>
           </div>
+
+          {canDismiss && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label={isAr ? 'إغلاق والتصفح كزائر' : 'Close and browse as guest'}
+              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-slate-400 hover:text-white hover:bg-white/10 shrink-0"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          )}
         </div>
 
         {!isSignedIn ? (
-          <div className="space-y-4 pt-1">
+          <div className="space-y-3.5 pt-1">
             <div className="flex items-start gap-2.5 text-xs text-slate-200 bg-[#070811] border border-[#22D3EE]/30 rounded-xl p-3.5 leading-relaxed">
               <ShieldCheck className="w-4 h-4 text-[#22D3EE] shrink-0 mt-0.5" />
               <span>
                 {isAr
-                  ? 'يجب تسجيل الدخول بحساب Google أولاً. إذا كنت سجّلت بياناتك من قبل فستدخل مباشرة بدون إدخال الاسم أو الرقم مرة أخرى، وإذا كانت أول مرة فستكمل الاسم ثلاثي ورقم الهاتف مرة واحدة فقط.'
-                  : 'Please sign in with Google first. Returning players enter immediately; first-time players enter their triple name and phone number once only.'}
+                  ? 'سجّل بحساب Google لحفظ بطولاتك وفريقك على كل أجهزتك، أو تصفح البطولات والماتشات فوراً كزائر.'
+                  : 'Sign in with Google to sync your tournaments & team across devices, or browse tournaments immediately as a guest.'}
               </span>
             </div>
+
+            {inAppWebView && (
+              <div className="flex items-start gap-2.5 text-xs text-amber-200 bg-amber-500/10 border border-amber-500/35 rounded-xl p-3 leading-relaxed">
+                <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <span>
+                  {isAr
+                    ? 'أنت تفتح الموقع من متصفح داخلي (مثل واتساب أو فيسبوك) وقد يمنع دخول Google. افتح الرابط في Chrome أو Safari أو اضغط «تصفح المنصة كزائر».'
+                    : 'You are in an in-app browser that may block Google login. Open in Chrome/Safari or tap Browse as Guest below.'}
+                </span>
+              </div>
+            )}
+
             <button
               type="button"
               disabled={signingIn}
@@ -1307,39 +1725,58 @@ export function UsernamePromptModal({
                     ? 'جاري تسجيل الدخول بـ Google...'
                     : 'Signing in with Google...'
                   : isAr
-                  ? 'تسجيل الدخول عبر Google (مطلوب)'
-                  : 'Sign in with Google (Required)'}
+                  ? 'تسجيل الدخول عبر Google'
+                  : 'Sign in with Google'}
               </span>
             </button>
+
+            {onClose && (
+              <button
+                type="button"
+                disabled={signingIn}
+                onClick={onClose}
+                className="w-full min-h-[44px] rounded-xl border border-white/15 hover:border-[#22D3EE]/50 bg-[#070811]/70 text-slate-200 hover:text-white font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition-colors"
+              >
+                <span>
+                  {isAr ? 'تصفح المنصة أولاً كزائر' : 'Browse Platform as Guest'}
+                </span>
+              </button>
+            )}
           </div>
         ) : checkingProfile ? (
           <div className="py-8 flex flex-col items-center justify-center gap-3 text-slate-300 text-xs">
             <Loader2 className="w-6 h-6 animate-spin text-[#D4FF00]" />
             <span>
               {isAr
-                ? 'جاري تحميل ملفك الشخصي والتحقق من تسجيلك السابق...'
-                : 'Loading your profile and checking previous registration...'}
+                ? 'جاري قراءة حسابك والتحقق من بياناتك...'
+                : 'Reading your account and checking saved details...'}
             </span>
           </div>
         ) : (
           <div className="space-y-3.5">
-            <div className="flex items-center gap-2 text-xs text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded-xl px-3 py-2">
-              <ShieldCheck className="w-4 h-4 shrink-0" />
+            <div className="bg-[#070811] border border-[#D4FF00]/30 rounded-xl px-3.5 py-2.5 text-xs text-slate-200 flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-[#D4FF00] shrink-0" />
               <span>
                 {isAr
-                  ? 'تُطلب هذه البيانات لأول مرة فقط: الاسم ثلاثي ورقم الهاتف، ولن يُطلب منك إدخالها مجدداً عند تسجيل الدخول لاحقاً.'
-                  : 'Required for your first login only: triple name and phone number. You will not be asked again.'}
+                  ? 'أول دخول: اكتب جميع بياناتك بالكامل (الاسم ثلاثي، اليوزر نيم، رقم الواتساب) — تم ملء بريد Gmail تلقائياً.'
+                  : 'First entry: please fill in all fields (Full Name, Username, WhatsApp) — only your Gmail is pre-filled.'}
               </span>
             </div>
 
             <div className="space-y-1.5">
-              <label htmlFor="prompt-triple-name" className="flex items-center gap-1.5 text-xs text-slate-200 font-semibold">
-                <UserCheck className="w-3.5 h-3.5 text-[#D4FF00]" />
-                <span>{isAr ? 'الاسم ثلاثي بالكامل (مطلوب)' : 'Full Triple Name (3 words required)'}</span>
+              <label htmlFor="prompt-triple-name" className="flex items-center justify-between gap-1.5 text-xs text-slate-200 font-semibold">
+                <span className="flex items-center gap-1.5">
+                  <UserCheck className="w-3.5 h-3.5 text-[#D4FF00]" />
+                  <span>{isAr ? 'الاسم ثلاثي بالكامل' : 'Full Triple Name (3 words)'}</span>
+                </span>
+                <span className="text-[10px] font-bold text-[#F02E97]">
+                  {isAr ? 'إلزامي *' : 'Required *'}
+                </span>
               </label>
               <input
                 id="prompt-triple-name"
                 type="text"
+                autoComplete="off"
                 autoFocus
                 value={fullNameInput}
                 onChange={(e) => setFullNameInput(e.target.value)}
@@ -1365,19 +1802,25 @@ export function UsernamePromptModal({
                   autoComplete="off"
                   value={usernameInput}
                   onChange={(e) => setUsernameInput(e.target.value)}
-                  placeholder={isAr ? 'اليوزر نيم الخاص بك' : 'Your username'}
+                  placeholder={isAr ? 'اكتب اليوزر نيم الخاص بك' : 'Enter your username'}
                   className="w-full min-h-[44px] bg-[#070811] border border-white/15 rounded-xl px-3.5 text-sm text-white font-mono-num focus:outline-none focus:border-[#D4FF00]"
                 />
               </div>
 
               <div className="space-y-1.5">
-                <label htmlFor="prompt-whatsapp-input" className="flex items-center gap-1.5 text-xs text-slate-200 font-semibold">
-                  <Phone className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>{isAr ? 'رقم الهاتف / الواتساب (مطلوب)' : 'Phone / WhatsApp Number (Required)'}</span>
+                <label htmlFor="prompt-whatsapp-input" className="flex items-center justify-between gap-1.5 text-xs text-slate-200 font-semibold">
+                  <span className="flex items-center gap-1.5">
+                    <Phone className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>{isAr ? 'رقم الواتساب' : 'WhatsApp Number'}</span>
+                  </span>
+                  <span className="text-[10px] font-bold text-[#F02E97]">
+                    {isAr ? 'إلزامي *' : 'Required *'}
+                  </span>
                 </label>
                 <input
                   id="prompt-whatsapp-input"
                   type="tel"
+                  autoComplete="off"
                   dir="ltr"
                   value={whatsappInput}
                   onChange={(e) => setWhatsappInput(e.target.value)}
@@ -1419,11 +1862,12 @@ export function UsernamePromptModal({
             {errorMsg && <p className="text-xs text-rose-400 font-semibold">{errorMsg}</p>}
 
             <div className="flex items-center gap-3 pt-1">
-              <button
+              <motion.button
                 type="button"
+                whileTap={prefersReduced ? undefined : { scale: 0.97 }}
                 disabled={submitting || !trimmedFullName || !trimmedUsername || !cleanWhatsapp}
                 onClick={handleConfirm}
-                className="flex-1 min-h-[46px] rounded-xl bg-[#D4FF00] hover:bg-[#E2FF4D] disabled:bg-slate-800 disabled:text-slate-500 text-[#070811] font-extrabold text-sm flex items-center justify-center gap-2 transition-colors"
+                className="arena-cta-shine flex-1 min-h-[46px] rounded-xl bg-[#D4FF00] hover:bg-[#E2FF4D] disabled:bg-slate-800 disabled:text-slate-500 text-[#070811] font-extrabold text-sm flex items-center justify-center gap-2 transition-colors"
               >
                 <Check className="w-4 h-4" />
                 <span>
@@ -1435,12 +1879,14 @@ export function UsernamePromptModal({
                     ? 'حفظ البيانات والبدء'
                     : 'Save & Continue'}
                 </span>
-              </button>
+              </motion.button>
             </div>
           </div>
         )}
-      </div>
-    </div>
+      </motion.div>
+    </motion.div>
+      )}
+    </AnimatePresence>
   );
 }
 
@@ -1448,6 +1894,11 @@ interface TeamRosterModalProps {
   participant: BracketParticipant | null;
   tournamentTitle?: string;
   modeTag?: MatchFormatTag;
+  viewerProfile?: PlayerProfile;
+  friendMembers?: TeamMember[];
+  friendRequests?: FriendRequest[];
+  onSendFriendRequest?: (targetQuery: string, role?: string) => Promise<boolean>;
+  onRespondFriendRequest?: (requestId: string, action: 'accept' | 'decline') => Promise<boolean>;
   onClose: () => void;
 }
 
@@ -1455,50 +1906,92 @@ export function TeamRosterModal({
   participant,
   tournamentTitle,
   modeTag,
+  viewerProfile,
+  friendMembers = [],
+  friendRequests = [],
+  onSendFriendRequest,
+  onRespondFriendRequest,
   onClose,
 }: TeamRosterModalProps) {
   const { lang, isAr } = useLanguage();
-  if (!participant) return null;
+  const prefersReduced = useReducedMotion();
+  const [busyHandle, setBusyHandle] = useState<string | null>(null);
+  const [localRequestedHandles, setLocalRequestedHandles] = useState<Record<string, boolean>>({});
 
-  const teamTitle = participant.teamName || participant.name;
-  const checkInSummary = getTeamCheckInSummary(participant, modeTag);
-  const derivedMembers: TeamRosterMember[] =
-    participant.rosterMembers && participant.rosterMembers.length > 0
-      ? participant.rosterMembers
-      : [
-          {
-            name: participant.username || participant.name,
-            username: participant.username,
-            role: isAr ? 'قائد الفريق' : 'Team Captain',
-          },
-          ...(participant.teammateUsername
-            ? [
-                {
-                  name: participant.teammateUsername,
-                  username: participant.teammateUsername,
-                  role: isAr ? 'شريك الفريق' : 'Teammate',
-                },
-              ]
-            : []),
-        ];
+  useEffect(() => {
+    setBusyHandle(null);
+    setLocalRequestedHandles({});
+  }, [participant?.id]);
+
+  const teamTitle = participant ? participant.teamName || participant.name : '';
+  const checkInSummary = participant
+    ? getTeamCheckInSummary(participant, modeTag)
+    : { arrivedCount: 0, status: 'pending', badge: '', members: [] };
+  const derivedMembers: TeamRosterMember[] = !participant
+    ? []
+    : participant.rosterMembers && participant.rosterMembers.length > 0
+    ? participant.rosterMembers
+    : [
+        {
+          name: participant.username || participant.name,
+          username: participant.username,
+          role: isAr ? 'قائد الفريق' : 'Team Captain',
+        },
+        ...(participant.teammateUsername
+          ? [
+              {
+                name: participant.teammateUsername,
+                username: participant.teammateUsername,
+                role: isAr
+                  ? modeTag === '2v2'
+                    ? 'شريك 2v2'
+                    : 'شريك الفريق'
+                  : modeTag === '2v2'
+                  ? '2v2 Partner'
+                  : 'Teammate',
+              },
+            ]
+          : []),
+      ];
+
+  const viewerHandleNorm = (viewerProfile?.handle || '').trim().replace(/^@+/, '').toLowerCase();
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
-      role="dialog"
-      aria-modal="true"
-      onClick={onClose}
-    >
-      <div
-        className="w-full sm:max-w-md bg-[#0E1222] border border-white/15 rounded-t-3xl sm:rounded-2xl p-6 shadow-2xl max-h-[85vh] overflow-y-auto relative"
-        onClick={(e) => e.stopPropagation()}
-      >
+    <AnimatePresence>
+      {participant && (
+        <motion.div
+          key="team-roster-backdrop"
+          initial={prefersReduced ? false : { opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={prefersReduced ? undefined : { opacity: 0 }}
+          transition={{ duration: 0.16 }}
+          className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={onClose}
+        >
+          <motion.div
+            initial={prefersReduced ? false : { opacity: 0, scale: 0.95, y: 16 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={prefersReduced ? undefined : { opacity: 0, scale: 0.96, y: 12 }}
+            transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+            className="w-full sm:max-w-md bg-[#0E1222] border border-white/15 rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] shadow-2xl max-h-[88dvh] overflow-y-auto relative"
+            onClick={(e) => e.stopPropagation()}
+          >
         <div className="h-1 arena-gradient-bar rounded-full -mt-2 mb-4" />
         <div className="flex items-start justify-between gap-4 mb-4">
           <div className="min-w-0">
             <div className="text-[11px] font-bold text-[#22D3EE] uppercase tracking-wider flex items-center gap-1.5 mb-1">
               <Users className="w-3.5 h-3.5" />
-              <span>{isAr ? 'أعضاء الفريق المسجلين' : 'Registered Team Roster'}</span>
+              <span>
+                {modeTag === '2v2'
+                  ? isAr
+                    ? 'لاعبا الفريق (2v2)'
+                    : '2v2 Team Players'
+                  : isAr
+                  ? 'أعضاء الفريق المسجلين'
+                  : 'Registered Team Roster'}
+              </span>
             </div>
             <h3 className="text-xl font-extrabold text-white truncate">{teamTitle}</h3>
             {tournamentTitle && (
@@ -1519,6 +2012,11 @@ export function TeamRosterModal({
           <span className="px-2.5 py-1 rounded-lg bg-[#D4FF00]/15 border border-[#D4FF00]/40 text-[#D4FF00] font-bold">
             {translateGroupName(participant.groupName, lang)}
           </span>
+          {modeTag && (
+            <span className="px-2.5 py-1 rounded-lg bg-[#7C3AED]/20 border border-[#7C3AED]/45 text-[#E9D5FF] font-mono-num font-bold">
+              {modeTag}
+            </span>
+          )}
           <span className="px-2.5 py-1 rounded-lg bg-[#070811] border border-white/10 text-slate-300 font-mono-num">
             {isAr ? `تصنيف #${participant.seed}` : `Seed #${participant.seed}`}
           </span>
@@ -1548,10 +2046,50 @@ export function TeamRosterModal({
 
           {derivedMembers.map((member, index) => {
             const memberChecked = checkInSummary.members[index]?.checkedIn;
+            const cleanMemberHandle = (member.username || '').trim().replace(/^@+/, '');
+            const memberHandleNorm = cleanMemberHandle.toLowerCase();
+            const isSelf = Boolean(
+              viewerProfile &&
+                ((memberHandleNorm && viewerHandleNorm && memberHandleNorm === viewerHandleNorm) ||
+                  (participant.registeredByUid &&
+                    participant.registeredByUid === viewerProfile.id &&
+                    index === 0))
+            );
+            const isAlreadyFriend = Boolean(
+              !isSelf &&
+                memberHandleNorm &&
+                friendMembers.some(
+                  (f) => f.handle.trim().replace(/^@+/, '').toLowerCase() === memberHandleNorm
+                )
+            );
+            const incomingPendingReq =
+              !isSelf && !isAlreadyFriend && memberHandleNorm && viewerProfile
+                ? friendRequests.find(
+                    (r) =>
+                      r.status === 'pending' &&
+                      r.toUid === viewerProfile.id &&
+                      r.fromHandle.trim().replace(/^@+/, '').toLowerCase() === memberHandleNorm
+                  )
+                : undefined;
+            const isOutgoingPending = Boolean(
+              !isSelf &&
+                !isAlreadyFriend &&
+                memberHandleNorm &&
+                (localRequestedHandles[memberHandleNorm] ||
+                  (viewerProfile &&
+                    friendRequests.some(
+                      (r) =>
+                        r.status === 'pending' &&
+                        r.fromUid === viewerProfile.id &&
+                        r.toHandle.trim().replace(/^@+/, '').toLowerCase() === memberHandleNorm
+                    )))
+            );
+            const isBusy = Boolean(memberHandleNorm && busyHandle === memberHandleNorm);
+
             return (
               <div
                 key={`${member.name}-${index}`}
-                className={`border rounded-xl px-3.5 py-3 flex items-center justify-between gap-3 ${
+                className={`border rounded-xl px-3.5 py-3 flex items-center justify-between gap-2.5 ${
                   memberChecked
                     ? 'bg-emerald-500/10 border-emerald-500/35'
                     : 'bg-[#070811] border-white/[0.08]'
@@ -1570,19 +2108,97 @@ export function TeamRosterModal({
                         </span>
                       )}
                     </div>
-                    {member.username && (
-                      <div className="text-[11px] font-mono-num text-slate-400 truncate">
-                        @{member.username}
-                      </div>
-                    )}
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+                      {cleanMemberHandle && (
+                        <span className="font-mono-num text-[#22D3EE] truncate">
+                          @{cleanMemberHandle}
+                        </span>
+                      )}
+                      {member.role && (
+                        <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-white/[0.06] text-slate-300 shrink-0">
+                          {member.role}
+                        </span>
+                      )}
+                    </div>
                   </div>
                 </div>
 
-                {member.role && (
-                  <span className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-[#D4FF00]/15 text-[#D4FF00] border border-[#D4FF00]/30 shrink-0">
-                    {member.role}
-                  </span>
-                )}
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {isSelf ? (
+                    <span className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-[#D4FF00]/15 text-[#D4FF00] border border-[#D4FF00]/30">
+                      {isAr ? 'أنت' : 'You'}
+                    </span>
+                  ) : isAlreadyFriend ? (
+                    <span className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 inline-flex items-center gap-1">
+                      <Check className="w-3 h-3" />
+                      <span>{isAr ? 'صديق' : 'Friend'}</span>
+                    </span>
+                  ) : incomingPendingReq && onRespondFriendRequest ? (
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={async () => {
+                        setBusyHandle(memberHandleNorm);
+                        try {
+                          await onRespondFriendRequest(incomingPendingReq.id, 'accept');
+                        } finally {
+                          setBusyHandle(null);
+                        }
+                      }}
+                      className="min-h-[32px] px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-[#070811] text-[11px] font-extrabold inline-flex items-center gap-1 transition-colors"
+                    >
+                      {isBusy ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <UserCheck className="w-3 h-3" />
+                      )}
+                      <span>{isAr ? 'قبول الصداقة' : 'Accept'}</span>
+                    </button>
+                  ) : isOutgoingPending ? (
+                    <span className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-300 border border-amber-500/35 inline-flex items-center gap-1">
+                      <Clock className="w-3 h-3" />
+                      <span>{isAr ? 'تم الإرسال' : 'Pending'}</span>
+                    </span>
+                  ) : participant.isDummy ? (
+                    <span className="text-[10px] font-semibold px-2 py-1 rounded-lg bg-white/[0.04] text-slate-400 border border-white/[0.06]">
+                      {isAr ? 'حساب تجريبي' : 'Simulated'}
+                    </span>
+                  ) : cleanMemberHandle && onSendFriendRequest ? (
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={async () => {
+                        setBusyHandle(memberHandleNorm);
+                        try {
+                          const ok = await onSendFriendRequest(
+                            cleanMemberHandle,
+                            modeTag === '2v2'
+                              ? isAr
+                                ? 'شريك 2v2'
+                                : '2v2 Partner'
+                              : member.role || (isAr ? 'صديق' : 'Friend')
+                          );
+                          if (ok) {
+                            setLocalRequestedHandles((prev) => ({
+                              ...prev,
+                              [memberHandleNorm]: true,
+                            }));
+                          }
+                        } finally {
+                          setBusyHandle(null);
+                        }
+                      }}
+                      className="min-h-[32px] px-2.5 py-1 rounded-lg bg-[#D4FF00]/15 hover:bg-[#D4FF00] text-[#D4FF00] hover:text-[#070811] border border-[#D4FF00]/45 disabled:opacity-50 text-[11px] font-extrabold inline-flex items-center gap-1 transition-colors"
+                    >
+                      {isBusy ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <UserPlus className="w-3 h-3" />
+                      )}
+                      <span>{isAr ? 'إضافة صديق' : 'Add Friend'}</span>
+                    </button>
+                  ) : null}
+                </div>
               </div>
             );
           })}
@@ -1601,7 +2217,301 @@ export function TeamRosterModal({
             {isAr ? 'إغلاق' : 'Close'}
           </button>
         </div>
-      </div>
-    </div>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
+}
+
+interface VerifyPaymentModalProps {
+  tournament: Tournament | null;
+  participant: BracketParticipant | null;
+  fawaterakConfigured?: boolean;
+  sha7nawyConfigured?: boolean;
+  onPaymentConfirmed?: (result: Sha7nawyConfirmedPayload) => void;
+  onClose: () => void;
+}
+
+export function VerifyPaymentModal({
+  tournament,
+  participant,
+  fawaterakConfigured,
+  sha7nawyConfigured,
+  onPaymentConfirmed,
+  onClose,
+}: VerifyPaymentModalProps) {
+  const { isAr } = useLanguage();
+  const prefersReduced = useReducedMotion();
+
+  if (!tournament || !participant) return null;
+
+  const cov = resolvePaymentCoverageMode(participant.paymentCoverage, tournament.modeTag);
+  const baseFeeNumeric =
+    cov === 'self_only'
+      ? computeTeamMemberShareAmount(tournament.entryFee, tournament.modeTag)
+      : computeFullTeamFeeAmount(tournament.entryFee, tournament.modeTag);
+  const discountPct =
+    typeof participant.appliedDiscountPercent === 'number' &&
+    participant.appliedDiscountPercent > 0
+      ? participant.appliedDiscountPercent
+      : 0;
+  const feeNumeric =
+    (discountPct > 0
+      ? applyPercentageDiscount(baseFeeNumeric, discountPct).finalAmount
+      : baseFeeNumeric) || 100;
+
+  return (
+    <motion.div
+      initial={prefersReduced ? false : { opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={prefersReduced ? undefined : { opacity: 0 }}
+      transition={{ duration: 0.16 }}
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-4"
+      role="dialog"
+      aria-modal="true"
+      onClick={onClose}
+    >
+      <motion.div
+        initial={prefersReduced ? false : { opacity: 0, scale: 0.95, y: 16 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        exit={prefersReduced ? undefined : { opacity: 0, scale: 0.96, y: 12 }}
+        transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+        className="w-full sm:max-w-lg bg-[#0E1222] border border-white/15 rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] shadow-2xl max-h-[90dvh] overflow-y-auto"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="h-1 arena-gradient-bar rounded-full -mt-2 mb-4" />
+        <div className="flex items-start justify-between gap-4 mb-4">
+          <div>
+            <p className="text-xs text-[#22D3EE] font-bold mb-1">
+              {isAr ? 'سداد رسوم الاشتراك إلكترونياً' : 'Online Tournament Entry Payment'}
+            </p>
+            <h3 className="text-lg font-bold text-white">{tournament.title}</h3>
+            <p className="text-xs text-slate-400 mt-0.5">
+              {participant.teamName || participant.name} (@{participant.username}) ·{' '}
+              <strong className="text-amber-300">
+                {cov === 'self_only'
+                  ? `${feeNumeric} ${isAr ? 'ج.م (حصة فردية)' : 'EGP (Split Share)'}`
+                  : discountPct > 0
+                  ? `${feeNumeric} ${isAr ? `ج.م (بعد خصم ${discountPct}%)` : `EGP (${discountPct}% Off)`}`
+                  : formatTeamEntryFeeBreakdown(tournament.entryFee, tournament.modeTag, isAr)}
+              </strong>
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-400 hover:text-white hover:bg-white/5"
+            aria-label={isAr ? 'إغلاق' : 'Close'}
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {participant.feeRejectionReason && (
+          <div className="mb-4 rounded-xl bg-rose-500/10 border border-rose-500/40 px-3.5 py-2.5 text-xs text-rose-200 flex items-start gap-2">
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <span>
+              {isAr ? 'ملاحظة: ' : 'Note: '}
+              <strong>{participant.feeRejectionReason}</strong>
+            </span>
+          </div>
+        )}
+
+        {participant.invoiceId && participant.invoiceRef ? (
+          <OnlinePaymentGatewayBox
+            amountNumeric={feeNumeric}
+            sha7nawyConfigured={Boolean(sha7nawyConfigured)}
+            fawaterakConfigured={Boolean(fawaterakConfigured)}
+            invoiceId={participant.invoiceId}
+            invoiceRef={participant.invoiceRef}
+            customerName={participant.payerName || participant.teamName || participant.name}
+            payerName={participant.payerName || participant.teamName || participant.name}
+            payerPhone={participant.payerPhone || ''}
+            email={participant.email}
+            tournamentTitle={tournament.title}
+            onPaymentConfirmed={onPaymentConfirmed}
+            isAr={isAr}
+          />
+        ) : (
+          <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-4 py-3 text-xs text-amber-200">
+            {isAr
+              ? 'جاري تجهيز رقم الفاتورة الإلكترونية — يرجى إغلاق النافذة وإعادة المحاولة بعد ثوانٍ.'
+              : 'Preparing digital invoice — please close and reopen in a few seconds.'}
+          </div>
+        )}
+
+        <div className="mt-5 flex justify-end">
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-h-[44px] px-5 rounded-xl border border-white/10 text-slate-300 hover:text-white text-sm"
+          >
+            {isAr ? 'إغلاق' : 'Close'}
+          </button>
+        </div>
+      </motion.div>
+    </motion.div>
+  );
+}
+
+interface ReceiptPreviewModalProps {
+  participant: BracketParticipant | null;
+  entryFee?: string;
+  modeTag?: MatchFormatTag;
+  onClose: () => void;
+  onApprove?: () => Promise<void>;
+  onReject?: (reason: string) => Promise<void>;
+}
+
+export function ReceiptPreviewModal({
+  participant,
+  entryFee,
+  modeTag,
+  onClose,
+  onApprove,
+  onReject,
+}: ReceiptPreviewModalProps) {
+  const { isAr } = useLanguage();
+  const prefersReduced = useReducedMotion();
+  const [rejectReason, setRejectReason] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  return (
+    <AnimatePresence>
+      {participant && (
+        <motion.div
+          key="receipt-preview-backdrop"
+          initial={prefersReduced ? false : { opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={prefersReduced ? undefined : { opacity: 0 }}
+          transition={{ duration: 0.16 }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-sm p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={onClose}
+        >
+          <motion.div
+            initial={prefersReduced ? false : { opacity: 0, scale: 0.94, y: 12 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={prefersReduced ? undefined : { opacity: 0, scale: 0.95, y: 10 }}
+            transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+            className="w-full max-w-md bg-[#0E1222] border border-white/15 rounded-2xl p-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] shadow-2xl space-y-4 max-h-[90dvh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <h3 className="text-base font-bold text-white flex items-center gap-2">
+              <Eye className="w-4 h-4 text-[#22D3EE]" />
+              <span>{isAr ? 'فحص إيصال التحويل' : 'Inspect Payment Receipt'}</span>
+            </h3>
+            <p className="text-xs text-slate-400 mt-0.5">
+              {participant.teamName || participant.name} (@{participant.username}) ·{' '}
+              {getPaymentMethodLabel(participant.paymentMethod, isAr)} ·{' '}
+              {formatTeamEntryFeeBreakdown(entryFee, modeTag, isAr)}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-h-[38px] min-w-[38px] rounded-xl text-slate-400 hover:text-white hover:bg-white/5 flex items-center justify-center"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {participant.paymentProofUrl ? (
+          <div className="rounded-xl overflow-hidden border border-white/15 bg-[#070811] flex items-center justify-center p-2">
+            <img
+              src={participant.paymentProofUrl}
+              alt={isAr ? 'إيصال الدفع' : 'Payment receipt'}
+              className="max-h-72 w-auto rounded-lg object-contain"
+            />
+          </div>
+        ) : (
+          <div className="rounded-xl border border-white/10 bg-[#070811] p-4 text-center text-xs text-slate-400">
+            {isAr ? 'لم يرفق صورة إيصال.' : 'No receipt image attached.'}
+          </div>
+        )}
+
+        <div className="rounded-xl bg-[#070811] border border-white/10 p-3 space-y-1 text-xs">
+          {participant.paymentRef && (
+            <div className="text-slate-300">
+              {isAr ? 'رقم العملية / المحوّل منه:' : 'Reference:'}{' '}
+              <span className="font-mono-num text-[#22D3EE] font-bold">
+                {participant.paymentRef}
+              </span>
+            </div>
+          )}
+          {participant.feeVerificationNote && (
+            <div className="text-slate-300">
+              {isAr ? 'نتيجة الفحص:' : 'Verification Note:'} {participant.feeVerificationNote}
+            </div>
+          )}
+        </div>
+
+        {onReject && (
+          <div className="space-y-2">
+            <input
+              type="text"
+              value={rejectReason}
+              onChange={(e) => setRejectReason(e.target.value)}
+              placeholder={
+                isAr
+                  ? 'سبب الرفض (مثال: صورة غير واضحة أو المبلغ ناقص)...'
+                  : 'Rejection reason (optional)...'
+              }
+              className="w-full min-h-[38px] bg-[#070811] border border-white/15 rounded-lg px-3 text-xs text-white"
+            />
+          </div>
+        )}
+
+        <div className="flex items-center gap-2 pt-1">
+          {onApprove && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  await onApprove();
+                  onClose();
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              className="flex-1 min-h-[42px] rounded-xl bg-emerald-500 hover:bg-emerald-400 text-[#070811] text-xs font-extrabold"
+            >
+              {isAr ? 'اعتماد الدفع ✓' : 'Approve Payment ✓'}
+            </button>
+          )}
+          {onReject && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  await onReject(
+                    rejectReason.trim() ||
+                      (isAr
+                        ? 'الإيصال غير مطابق أو غير واضح — يرجى إعادة الرفع.'
+                        : 'Receipt unclear or invalid.')
+                  );
+                  onClose();
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              className="flex-1 min-h-[42px] rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/45 text-rose-200 text-xs font-extrabold"
+            >
+              {isAr ? 'رفض الإيصال ✗' : 'Reject Receipt ✗'}
+            </button>
+          )}
+        </div>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
   );
 }

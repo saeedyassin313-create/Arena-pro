@@ -24,6 +24,7 @@ interface FriendsChatPanelProps {
   onMarkChannelRead: (channelId: string) => void;
   sectionRef?: RefObject<HTMLElement | null>;
   onVisibilityChange?: (visible: boolean) => void;
+  compactModal?: boolean;
 }
 
 function getChannelForTarget(myUid: string, target: string): string {
@@ -42,6 +43,7 @@ export function FriendsChatPanel({
   onMarkChannelRead,
   sectionRef,
   onVisibilityChange,
+  compactModal = false,
 }: FriendsChatPanelProps) {
   const { isAr } = useLanguage();
   const [draft, setDraft] = useState('');
@@ -163,26 +165,32 @@ export function FriendsChatPanel({
   return (
     <section
       ref={sectionRef}
-      id="friends-chat-section"
-      className="bg-[#0E1222] border border-white/[0.08] rounded-2xl overflow-hidden"
+      id={compactModal ? 'friends-chat-modal-section' : 'friends-chat-section'}
+      className={
+        compactModal
+          ? 'bg-[#0E1222] overflow-hidden'
+          : 'bg-[#0E1222] border border-white/[0.08] rounded-2xl overflow-hidden'
+      }
     >
-      <div className="px-5 py-4 border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <div className="w-9 h-9 rounded-xl bg-[#D4FF00]/15 border border-[#D4FF00]/35 flex items-center justify-center text-[#D4FF00] shrink-0">
-            <MessageCircle className="w-4 h-4" />
-          </div>
-          <div>
-            <h2 className="text-base sm:text-lg font-bold text-white">
-              {isAr ? 'شات الأصدقاء المباشر' : 'Friends Live Chat'}
-            </h2>
-            <p className="text-xs text-slate-400">
-              {isAr
-                ? 'تواصل لحظياً مع أصدقائك، وتصلك رسالة تنبيه من الأعلى لو كنت خارج الشات.'
-                : 'Real-time chat with friends — instant top alert whenever you are outside the chat.'}
-            </p>
+      {!compactModal && (
+        <div className="px-5 py-4 border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-[#D4FF00]/15 border border-[#D4FF00]/35 flex items-center justify-center text-[#D4FF00] shrink-0">
+              <MessageCircle className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-base sm:text-lg font-bold text-white">
+                {isAr ? 'شات الأصدقاء المباشر' : 'Friends Live Chat'}
+              </h2>
+              <p className="text-xs text-slate-400">
+                {isAr
+                  ? 'تواصل لحظياً مع أصدقائك، وتصلك رسالة تنبيه من الأعلى لو كنت خارج الشات.'
+                  : 'Real-time chat with friends — instant top alert whenever you are outside the chat.'}
+              </p>
+            </div>
           </div>
         </div>
-      </div>
+      )}
 
       {!canChat ? (
         <div className="p-6 text-center text-xs text-slate-400">
@@ -191,9 +199,9 @@ export function FriendsChatPanel({
             : 'Save your player username first in Player Account Details to enable Friends Chat.'}
         </div>
       ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-12 min-h-[380px]">
+        <div className={`grid grid-cols-1 lg:grid-cols-12 ${compactModal ? 'min-h-[420px]' : 'min-h-[380px]'}`}>
           {/* Contacts Sidebar / Mobile Horizontal Selector */}
-          <aside className="lg:col-span-4 border-b lg:border-b-0 lg:border-e border-white/[0.08] bg-[#070811]/60 p-3 flex lg:flex-col gap-2 overflow-x-auto lg:overflow-y-auto max-h-[380px]">
+          <aside className="lg:col-span-4 border-b lg:border-b-0 lg:border-e border-white/[0.08] bg-[#070811]/60 p-3 flex lg:flex-col gap-2 overflow-x-auto lg:overflow-y-auto max-h-[420px]">
             <button
               type="button"
               onClick={() => onSelectTarget('team-group')}

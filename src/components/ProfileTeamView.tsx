@@ -2,26 +2,36 @@ import { useEffect, useState, type RefObject } from 'react';
 import QRCode from 'qrcode';
 import {
   AlertCircle,
+  Award,
   Bell,
   Calendar,
   Check,
   CheckCircle2,
   Clock,
   Copy,
+  Crown,
   Globe,
   Loader2,
+  Lock,
+  LogIn,
+  LogOut,
   Mail,
+  Medal,
   MessageCircle,
+  Printer,
   QrCode,
+  ReceiptText,
   RefreshCw,
   Save,
   Shield,
   ShieldCheck,
   Trash2,
+  Trophy,
   Unlock,
   UserCheck,
   UserPlus,
   Users,
+  Wallet,
   X,
 } from 'lucide-react';
 import { useLanguage } from '../i18n/LanguageContext.tsx';
@@ -36,16 +46,21 @@ import type {
   FriendChatMessage,
   FriendRequest,
   GameInfo,
+  PaymentLogRecord,
   PlayerNotification,
   PlayerProfile,
   TeamClan,
+  Tournament,
 } from '../types.ts';
+import { getPaymentCoverageLabel, getPaymentMethodLabel } from '../utils/fees.ts';
 import { usePlayerLookup } from '../utils/playerLookup.ts';
+import { getPlayerTournamentPlacement } from '../utils/tournamentPlacement.ts';
 import {
   hasTripleName,
   isValidWhatsappNumber,
   sanitizeWhatsappInput,
 } from '../utils/validation.ts';
+import { FixtureScheduleBoard } from './FixtureScheduleBoard.tsx';
 import { FriendsChatPanel, type ChatContact } from './FriendsChatPanel.tsx';
 import { buildProfileQrUrl } from './QrCodeModal.tsx';
 
@@ -53,7 +68,9 @@ interface ProfileTeamViewProps {
   profile: PlayerProfile;
   team: TeamClan;
   games: GameInfo[];
+  tournaments?: Tournament[];
   notifications?: PlayerNotification[];
+  paymentLogs?: PaymentLogRecord[];
   friendMessages?: FriendChatMessage[];
   friendRequests?: FriendRequest[];
   chatContacts?: ChatContact[];
@@ -61,6 +78,8 @@ interface ProfileTeamViewProps {
   initialFriendQuery?: string;
   onClearInitialFriendQuery?: () => void;
   onOpenQrModal?: () => void;
+  onOpenTournament?: (tournamentId: string) => void;
+  onOpenInvoice?: (invoiceId: string, invoiceRef: string) => void;
   onSelectChatTarget?: (target: string) => void;
   onSendChatMessage?: (target: string, text: string, targetHandle?: string) => Promise<boolean>;
   onMarkChatRead?: (channelId: string) => void;
@@ -78,13 +97,17 @@ interface ProfileTeamViewProps {
   canUnlockAdmin?: boolean;
   isAdminLocked?: boolean;
   onUnlockAdmin?: () => void;
+  onSignOut?: () => Promise<void> | void;
+  onGoogleSignIn?: () => Promise<void> | void;
 }
 
 export function ProfileTeamView({
   profile,
   team,
   games: _games,
+  tournaments = [],
   notifications = [],
+  paymentLogs = [],
   friendMessages = [],
   friendRequests = [],
   chatContacts = [],
@@ -92,6 +115,8 @@ export function ProfileTeamView({
   initialFriendQuery = '',
   onClearInitialFriendQuery,
   onOpenQrModal,
+  onOpenTournament,
+  onOpenInvoice,
   onSelectChatTarget = () => {},
   onSendChatMessage = async () => false,
   onMarkChatRead = () => {},
@@ -104,6 +129,8 @@ export function ProfileTeamView({
   canUnlockAdmin = false,
   isAdminLocked = false,
   onUnlockAdmin,
+  onSignOut,
+  onGoogleSignIn,
 }: ProfileTeamViewProps) {
   const { lang, isAr, toggleLang } = useLanguage();
   const [displayName, setDisplayName] = useState(profile.displayName);
@@ -123,8 +150,10 @@ export function ProfileTeamView({
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedUser, setCopiedUser] = useState(false);
   const [savingTeam, setSavingTeam] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
   const [respondingReqId, setRespondingReqId] = useState<string | null>(null);
   const [miniQrUrl, setMiniQrUrl] = useState<string>('');
+  const [activeInvoiceLog, setActiveInvoiceLog] = useState<PaymentLogRecord | null>(null);
 
   const incomingPending = friendRequests.filter(
     (r) => r.toUid === profile.id && r.status === 'pending'
@@ -413,8 +442,88 @@ export function ProfileTeamView({
               </span>
             </button>
           )}
+
+          {profile.isGoogleSignedIn && onSignOut && (
+            <button
+              type="button"
+              disabled={signingOut}
+              onClick={async () => {
+                setSigningOut(true);
+                try {
+                  await onSignOut();
+                } finally {
+                  setSigningOut(false);
+                }
+              }}
+              className="min-h-[42px] px-4 py-2 rounded-xl border border-rose-500/45 bg-rose-500/10 hover:bg-rose-500/20 disabled:opacity-50 text-xs font-extrabold text-rose-200 flex items-center gap-2 transition-colors"
+            >
+              <LogOut className="w-4 h-4 shrink-0" />
+              <span>
+                {signingOut
+                  ? isAr
+                    ? 'جاري الخروج...'
+                    : 'Signing out...'
+                  : isAr
+                  ? 'تسجيل الخروج (Sign Out)'
+                  : 'Sign Out'}
+              </span>
+            </button>
+          )}
+
+          {!profile.isGoogleSignedIn && onGoogleSignIn && (
+            <button
+              type="button"
+              onClick={() => void onGoogleSignIn()}
+              className="min-h-[42px] px-4 py-2 rounded-xl bg-white hover:bg-slate-100 text-[#070811] text-xs font-extrabold flex items-center gap-2 transition-colors"
+            >
+              <LogIn className="w-4 h-4 shrink-0" />
+              <span>{isAr ? 'دخول بـ Google' : 'Google Sign In'}</span>
+            </button>
+          )}
         </div>
       </div>
+
+      {/* Dedicated For You Section — Personal Match Schedule */}
+      <section
+        id="personal-schedule-board"
+        aria-label={isAr ? 'مخصوص ليك — جدول ماتشاتك' : 'For You — Your Match Schedule'}
+        className="bg-[#0E1222] border border-[#D4FF00]/30 rounded-2xl p-5 sm:p-6 space-y-4 scroll-mt-20"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-white/[0.08]">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-[#D4FF00]/15 border border-[#D4FF00]/35 flex items-center justify-center text-[#D4FF00] shrink-0">
+              <Calendar className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-base sm:text-lg font-extrabold text-white">
+                {isAr ? 'مخصوص ليك — جدول ماتشاتك' : 'For You — Your Match Schedule'}
+              </h2>
+              <p className="text-xs text-slate-400">
+                {isAr
+                  ? 'جدول مواعيد مبارياتك ومباريات فريقك القادمة مرتب حسب المواعيد.'
+                  : 'Your upcoming personal & team match schedule sorted chronologically.'}
+              </p>
+            </div>
+          </div>
+          <span className="self-start sm:self-center text-[11px] font-bold px-2.5 py-1 rounded-lg bg-[#D4FF00]/15 text-[#D4FF00] border border-[#D4FF00]/30">
+            {isAr ? 'مخصوص ليك' : 'For You'}
+          </span>
+        </div>
+
+        <FixtureScheduleBoard
+          profile={profile}
+          tournaments={tournaments}
+          notifications={notifications}
+          onOpenTournament={onOpenTournament}
+          emptyFallback={
+            <div className="bg-[#070811] border border-white/[0.06] rounded-xl p-5 text-center text-xs text-slate-400">
+              {isAr
+                ? 'لا توجد مباريات مجدولة لك حالياً — بمجرد تسجيلك وتحديد المواعيد سيظهر جدولك هنا.'
+                : 'No scheduled matches for you yet — once registered and scheduled, your fixtures appear here.'}
+            </div>
+          }
+        />
+      </section>
 
       {/* Pending Incoming Friend Requests Card */}
       {incomingPending.length > 0 && (
@@ -472,6 +581,182 @@ export function ProfileTeamView({
           </div>
         </section>
       )}
+
+      {/* Player Tournament Results & Exit Round History (Top 3 Gold/Silver/Bronze, Lost = Closed/Dimmed) */}
+      {(() => {
+        const placements = tournaments
+          .map((t) => getPlayerTournamentPlacement(t, profile))
+          .filter((item): item is NonNullable<typeof item> => Boolean(item));
+        const goldCount = placements.filter((p) => p.outcome === 'rank1').length;
+        const silverCount = placements.filter((p) => p.outcome === 'rank2').length;
+        const bronzeCount = placements.filter((p) => p.outcome === 'rank3').length;
+        const exitCount = placements.filter((p) => p.outcome === 'eliminated').length;
+
+        return (
+          <section className="bg-[#0E1222] border border-white/[0.08] rounded-2xl p-6 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-white/[0.08]">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-amber-400/15 border border-amber-400/35 flex items-center justify-center text-amber-300 shrink-0">
+                  <Trophy className="w-4 h-4" />
+                </div>
+                <div>
+                  <h2 className="text-base font-bold text-white">
+                    {isAr
+                      ? `سجل بطولاتي وإنجازاتي (${placements.length})`
+                      : `My Tournament History & Placements (${placements.length})`}
+                  </h2>
+                  <p className="text-xs text-slate-400">
+                    {isAr
+                      ? 'المراكز الثلاثة الأولى تتلوّن بالجولد والسيلفر والبرونز، ومن خرج من البطولة يُكتب دوره ويُقفل لونه.'
+                      : 'Top 3 finishes glow Gold, Silver & Bronze; eliminated runs record your exit round in dimmed dark style.'}
+                  </p>
+                </div>
+              </div>
+
+              {placements.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold">
+                  <span className="px-2.5 py-1 rounded-lg arena-winner-gold-slot inline-flex items-center gap-1">
+                    <Crown className="w-3 h-3" />
+                    <span>{isAr ? `أول: ${goldCount}` : `1st: ${goldCount}`}</span>
+                  </span>
+                  <span className="px-2.5 py-1 rounded-lg arena-winner-silver-slot inline-flex items-center gap-1">
+                    <Medal className="w-3 h-3" />
+                    <span>{isAr ? `ثاني: ${silverCount}` : `2nd: ${silverCount}`}</span>
+                  </span>
+                  <span className="px-2.5 py-1 rounded-lg arena-winner-bronze-slot inline-flex items-center gap-1">
+                    <Award className="w-3 h-3" />
+                    <span>{isAr ? `ثالث: ${bronzeCount}` : `3rd: ${bronzeCount}`}</span>
+                  </span>
+                  <span className="px-2.5 py-1 rounded-lg bg-[#05060B] border border-white/[0.08] text-slate-400 inline-flex items-center gap-1">
+                    <Lock className="w-3 h-3" />
+                    <span>{isAr ? `خروج: ${exitCount}` : `Out: ${exitCount}`}</span>
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {placements.length === 0 ? (
+              <div className="bg-[#070811] border border-white/[0.06] rounded-xl p-5 text-center text-xs text-slate-400">
+                {isAr
+                  ? 'لم تسجل في أي بطولة بعد — بمجرد المشاركة سيظهر هنا ترتيبك أو الدور الذي خرجت منه.'
+                  : 'No tournament entries yet — join a tournament to track your podium finishes and exit rounds here.'}
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {placements.map((item) => {
+                  const isGold = item.tone === 'gold';
+                  const isSilver = item.tone === 'silver';
+                  const isBronze = item.tone === 'bronze';
+                  const isClosed = item.tone === 'closed';
+
+                  return (
+                    <button
+                      key={item.tournament.id}
+                      type="button"
+                      onClick={() => onOpenTournament?.(item.tournament.id)}
+                      className={`text-start rounded-xl border p-4 space-y-2.5 transition-all hover:brightness-110 ${
+                        isGold
+                          ? 'arena-winner-gold-slot'
+                          : isSilver
+                          ? 'arena-winner-silver-slot'
+                          : isBronze
+                          ? 'arena-winner-bronze-slot'
+                          : isClosed
+                          ? 'bg-[#05060B]/90 border-white/[0.05] opacity-55 saturate-50'
+                          : 'bg-[#070811] border-[#22D3EE]/35 hover:border-[#22D3EE]/60'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div
+                            className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
+                              isGold
+                                ? 'arena-winner-gold-badge'
+                                : isSilver
+                                ? 'arena-winner-silver-badge'
+                                : isBronze
+                                ? 'arena-winner-bronze-badge'
+                                : isClosed
+                                ? 'bg-white/[0.05] border border-white/[0.08] text-slate-500'
+                                : 'bg-[#22D3EE]/15 border border-[#22D3EE]/35 text-[#22D3EE]'
+                            }`}
+                          >
+                            {isGold ? (
+                              <Crown className="w-4 h-4" />
+                            ) : isSilver ? (
+                              <Medal className="w-4 h-4" />
+                            ) : isBronze ? (
+                              <Award className="w-4 h-4" />
+                            ) : isClosed ? (
+                              <Lock className="w-4 h-4" />
+                            ) : (
+                              <Trophy className="w-4 h-4" />
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <div
+                              className={`text-sm font-extrabold truncate ${
+                                isClosed ? 'text-slate-400' : 'text-white'
+                              }`}
+                            >
+                              {item.tournament.title}
+                            </div>
+                            <div className="text-[11px] font-mono-num text-slate-400 truncate">
+                              {item.participant.teamName || item.participant.name} ·{' '}
+                              {item.tournament.modeTag}
+                            </div>
+                          </div>
+                        </div>
+
+                        <span
+                          className={`text-[10px] font-black px-2 py-0.5 rounded shrink-0 ${
+                            isGold
+                              ? 'arena-winner-gold-badge'
+                              : isSilver
+                              ? 'arena-winner-silver-badge'
+                              : isBronze
+                              ? 'arena-winner-bronze-badge'
+                              : isClosed
+                              ? 'bg-white/[0.06] text-slate-400 border border-white/[0.08]'
+                              : 'bg-[#22D3EE]/15 text-[#22D3EE] border border-[#22D3EE]/35'
+                          }`}
+                        >
+                          {isAr ? item.badgeTextAr : item.badgeTextEn}
+                        </span>
+                      </div>
+
+                      <div className="pt-2 border-t border-white/[0.07] space-y-0.5">
+                        <div
+                          className={`text-xs font-extrabold ${
+                            isGold
+                              ? 'arena-winner-gold-text'
+                              : isSilver
+                              ? 'arena-winner-silver-text'
+                              : isBronze
+                              ? 'arena-winner-bronze-text'
+                              : isClosed
+                              ? 'text-slate-400'
+                              : 'text-[#22D3EE]'
+                          }`}
+                        >
+                          {isAr ? item.headlineAr : item.headlineEn}
+                        </div>
+                        <div
+                          className={`text-[11px] ${
+                            isClosed ? 'text-slate-500' : 'text-slate-300'
+                          }`}
+                        >
+                          {isAr ? item.detailAr : item.detailEn}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        );
+      })()}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         <section className="lg:col-span-6 bg-[#0E1222] border border-white/[0.08] rounded-2xl p-6 space-y-5">
@@ -987,8 +1272,8 @@ export function ProfileTeamView({
         {notifications.length === 0 ? (
           <div className="bg-[#070811] border border-white/[0.06] rounded-xl p-5 text-center text-xs text-slate-400">
             {isAr
-              ? 'لا توجد تنبيهات بعد — سجّل في بطولة ليصلك إشعار المجموعة ومواعيد الماتشات هنا فور تحديدها.'
-              : 'No notifications yet — register in a tournament to receive group and match time alerts here.'}
+              ? 'تظهر هنا كل تنبيهات المواعيد المرسلة لك ولفريقك فور اعتمادها من الإدارة.'
+              : 'All schedule notices dispatched for you and your teammates appear here.'}
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -1044,6 +1329,280 @@ export function ProfileTeamView({
           </div>
         )}
       </section>
+
+      {/* Player Payment History & Arena Pro Invoices Log */}
+      <section className="bg-[#0E1222] border border-white/[0.08] rounded-2xl p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-white/[0.08]">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-[#D4FF00]/15 border border-[#D4FF00]/35 flex items-center justify-center text-[#D4FF00] shrink-0">
+              <Wallet className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-base font-bold text-white">
+                {isAr
+                  ? `سجل عمليات الدفع والفواتير (${paymentLogs.length})`
+                  : `Payment History & Invoices (${paymentLogs.length})`}
+              </h2>
+              <p className="text-xs text-slate-400">
+                {isAr
+                  ? 'يظهر هنا كل ما دفعته مع رقم المحفظة واسم القائم بالدفع وحالة تأكيد الحجز والفاتورة.'
+                  : 'All completed and pending tournament payments with sender phone, name, and invoice.'}
+              </p>
+            </div>
+          </div>
+        </div>
+
+        {paymentLogs.length === 0 ? (
+          <div className="bg-[#070811] border border-white/[0.06] rounded-xl p-5 text-center text-xs text-slate-400">
+            {isAr
+              ? 'لا توجد عمليات دفع مسجلة حتى الآن — عند الاشتراك في بطولة مدفوعة ستظهر الفاتورة وسجل الدفع هنا.'
+              : 'No payment transactions recorded yet.'}
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {paymentLogs.map((log) => {
+              const isPaidLog = log.status === 'paid';
+              const isReviewLog = log.status === 'under_review';
+              const walletLabel =
+                log.walletSubMethod === 'vf_cash'
+                  ? 'فودافون كاش'
+                  : log.walletSubMethod === 'or_cash'
+                  ? 'أورانج كاش'
+                  : log.walletSubMethod === 'et_cash'
+                  ? 'اتصالات كاش'
+                  : getPaymentMethodLabel(log.paymentMethod, isAr);
+
+              return (
+                <div
+                  key={log.id}
+                  className="bg-[#070811] border border-white/[0.08] rounded-xl p-4 space-y-2.5 text-xs"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-black text-white truncate">
+                        {log.invoiceTitle || `Arena Pro لبطولة ${log.tournamentTitle}`}
+                      </div>
+                      <div className="text-[11px] text-slate-400 mt-0.5">
+                        {new Date(log.confirmedAt || log.createdAt).toLocaleString(
+                          isAr ? 'ar-EG' : 'en-US',
+                          { dateStyle: 'medium', timeStyle: 'short' }
+                        )}
+                      </div>
+                    </div>
+                    <span
+                      className={`px-2 py-0.5 rounded text-[10px] font-extrabold shrink-0 border ${
+                        isPaidLog
+                          ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                          : isReviewLog
+                          ? 'bg-[#22D3EE]/15 border-[#22D3EE]/40 text-[#22D3EE]'
+                          : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                      }`}
+                    >
+                      {log.bookingConfirmed
+                        ? isAr
+                          ? 'تم تأكيد الحجز ✓'
+                          : 'Booking Confirmed ✓'
+                        : isReviewLog
+                        ? isAr
+                          ? 'قيد المراجعة ⏳'
+                          : 'Under Review ⏳'
+                        : isAr
+                        ? 'بانتظار الدفع'
+                        : 'Pending'}
+                    </span>
+                  </div>
+
+                  <div className="bg-[#0E1222] border border-white/[0.06] rounded-lg p-3 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400">{isAr ? 'من اسم:' : 'From Name:'}</span>
+                      <strong className="text-white truncate">
+                        {log.payerName}{' '}
+                        <span dir="ltr" className="font-mono-num text-[#22D3EE] font-normal">
+                          (@{log.payerUsername})
+                        </span>
+                      </strong>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400">{isAr ? 'من رقم:' : 'From Number:'}</span>
+                      <strong dir="ltr" className="font-mono-num text-[#22D3EE]">
+                        {log.payerPhone || (isAr ? 'غير مسجل' : 'N/A')}
+                      </strong>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400">{isAr ? 'المبلغ:' : 'Amount:'}</span>
+                      <strong className="font-mono-num text-[#D4FF00]">
+                        {log.amountNumeric} {log.currency || 'EGP'}
+                      </strong>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400">{isAr ? 'الوسيلة:' : 'Method:'}</span>
+                      <span className="text-slate-200 font-semibold">{walletLabel}</span>
+                    </div>
+
+                    {log.coverageMode && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-400">{isAr ? 'نوع الدفع:' : 'Coverage:'}</span>
+                        <span className="text-slate-300">
+                          {getPaymentCoverageLabel(log.coverageMode, isAr)}
+                        </span>
+                      </div>
+                    )}
+
+                    {(log.reference || log.orderId) && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-400">{isAr ? 'المرجع:' : 'Reference:'}</span>
+                        <span dir="ltr" className="font-mono-num text-slate-300 truncate max-w-[180px]">
+                          {log.reference || log.orderId}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setActiveInvoiceLog(log)}
+                      className="flex-1 min-h-[36px] px-3 rounded-lg bg-[#22D3EE]/15 hover:bg-[#22D3EE]/25 border border-[#22D3EE]/40 text-[#22D3EE] text-[11px] font-extrabold inline-flex items-center justify-center gap-1.5"
+                    >
+                      <ReceiptText className="w-3.5 h-3.5" />
+                      <span>{isAr ? 'عرض الفاتورة' : 'View Invoice'}</span>
+                    </button>
+                    {log.invoiceId && log.invoiceRef && onOpenInvoice && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenInvoice(log.invoiceId!, log.invoiceRef!)}
+                        className="min-h-[36px] px-3 rounded-lg bg-[#0E1222] hover:bg-white/10 border border-white/15 text-slate-200 text-[11px] font-bold"
+                      >
+                        {isAr ? 'صفحة الفاتورة' : 'Invoice Page'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Printable In-App Arena Pro Invoice Modal */}
+      {activeInvoiceLog && (
+        <div
+          dir="rtl"
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setActiveInvoiceLog(null)}
+        >
+          <div
+            className="w-full max-w-md bg-[#0E1222] border border-[#D4FF00]/40 rounded-2xl p-5 sm:p-6 space-y-4 shadow-2xl text-right"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3 pb-3 border-b border-white/10">
+              <div className="space-y-1">
+                <div className="text-[10px] font-black tracking-widest uppercase text-[#22D3EE]">
+                  ARENA PRO OFFICIAL INVOICE
+                </div>
+                <h3 className="text-base font-black text-white">
+                  {activeInvoiceLog.invoiceTitle ||
+                    `Arena Pro لبطولة ${activeInvoiceLog.tournamentTitle}`}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveInvoiceLog(null)}
+                className="min-h-[36px] min-w-[36px] rounded-xl text-slate-400 hover:text-white hover:bg-white/5 flex items-center justify-center"
+                aria-label={isAr ? 'إغلاق' : 'Close'}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="bg-[#070811] border border-white/10 rounded-xl p-4 space-y-2.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">{isAr ? 'حالة الحجز:' : 'Booking Status:'}</span>
+                <span
+                  className={`font-extrabold ${
+                    activeInvoiceLog.bookingConfirmed ? 'text-emerald-300' : 'text-amber-300'
+                  }`}
+                >
+                  {activeInvoiceLog.bookingConfirmed
+                    ? 'تم تأكيد الحجز والدفع ✓'
+                    : 'قيد المراجعة / بانتظار التأكيد'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">{isAr ? 'الفاتورة تخص:' : 'Invoice For:'}</span>
+                <strong className="text-white">
+                  Arena Pro لبطولة {activeInvoiceLog.tournamentTitle}
+                </strong>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">{isAr ? 'من اسم:' : 'Paid By Name:'}</span>
+                <strong className="text-white">{activeInvoiceLog.payerName}</strong>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">{isAr ? 'اليوزر نيم:' : 'Username:'}</span>
+                <span dir="ltr" className="font-mono-num text-[#22D3EE]">
+                  @{activeInvoiceLog.payerUsername}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">{isAr ? 'من رقم:' : 'From Number:'}</span>
+                <strong dir="ltr" className="font-mono-num text-[#22D3EE]">
+                  {activeInvoiceLog.payerPhone || 'غير مسجل'}
+                </strong>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">{isAr ? 'المبلغ المدفوع:' : 'Amount:'}</span>
+                <strong className="font-mono-num text-[#D4FF00]">
+                  {activeInvoiceLog.amountNumeric} {activeInvoiceLog.currency || 'EGP'}
+                </strong>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">{isAr ? 'الوسيلة:' : 'Method:'}</span>
+                <span className="text-white">
+                  {getPaymentMethodLabel(activeInvoiceLog.paymentMethod, isAr)}
+                </span>
+              </div>
+              {activeInvoiceLog.coverageMode && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-400">{isAr ? 'نظام الدفع:' : 'Coverage:'}</span>
+                  <span className="text-slate-200">
+                    {getPaymentCoverageLabel(activeInvoiceLog.coverageMode, isAr)}
+                  </span>
+                </div>
+              )}
+              {(activeInvoiceLog.reference || activeInvoiceLog.orderId) && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-400">{isAr ? 'رقم المرجع / الطلب:' : 'Ref / Order:'}</span>
+                  <span dir="ltr" className="font-mono-num text-slate-300">
+                    {activeInvoiceLog.reference || activeInvoiceLog.orderId}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2 print:hidden">
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="flex-1 min-h-[42px] rounded-xl bg-[#D4FF00] hover:bg-[#E2FF4D] text-[#070811] text-xs font-black inline-flex items-center justify-center gap-1.5"
+              >
+                <Printer className="w-4 h-4" />
+                <span>{isAr ? 'طباعة الفاتورة' : 'Print Invoice'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveInvoiceLog(null)}
+                className="min-h-[42px] px-4 rounded-xl border border-white/15 text-xs font-bold text-slate-300 hover:text-white"
+              >
+                {isAr ? 'إغلاق' : 'Close'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

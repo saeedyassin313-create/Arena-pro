@@ -10,18 +10,26 @@ import {
   QrCode,
   RotateCcw,
   Search,
+  Ticket,
   UserCheck,
   Users,
 } from 'lucide-react';
 import { auth } from '../firebase.ts';
 import { useLanguage } from '../i18n/LanguageContext.tsx';
 import { translateGroupName } from '../i18n/helpers.ts';
-import type { BracketParticipant, Tournament } from '../types.ts';
+import type { BracketParticipant, FeeStatus, PaymentMethod, Tournament } from '../types.ts';
 import {
   extractScannedIdentifier,
   getTeamCheckInSummary,
   type TeamCheckInSummary,
 } from '../utils/checkin.ts';
+import {
+  formatTeamEntryFeeBreakdown,
+  getFeeStatusLabel,
+  getFeeVerificationLabel,
+  getPaymentMethodLabel,
+  isFreeEntryFee,
+} from '../utils/fees.ts';
 import { lookupDirectoryInFirestore } from '../utils/firestoreSync.ts';
 
 export interface CheckInActionResult {
@@ -49,8 +57,20 @@ interface AdminCheckinScannerProps {
       action?: 'checkin' | 'undo' | 'toggle';
       resolvedHandle?: string;
       resolvedPlayerCode?: string;
+      markFeePaid?: boolean;
     }
   ) => Promise<CheckInActionResult>;
+  onUpdateParticipantFeeStatus?: (
+    tournamentId: string,
+    participantId: string,
+    payload: {
+      feeStatus: FeeStatus;
+      paymentMethod?: PaymentMethod;
+      paymentRef?: string;
+      rejectProof?: boolean;
+      rejectionReason?: string;
+    }
+  ) => Promise<boolean>;
 }
 
 function playFeedbackTone(kind: 'one_ready' | 'team_ready' | 'error' | 'undo') {
@@ -100,6 +120,7 @@ export function AdminCheckinScanner({
   selectedTournamentId,
   onSelectTournament,
   onCheckInPlayer,
+  onUpdateParticipantFeeStatus,
 }: AdminCheckinScannerProps) {
   const { lang, isAr } = useLanguage();
 
@@ -829,12 +850,116 @@ export function AdminCheckinScanner({
                         </div>
                       </div>
 
-                      <span
-                        className={`px-3 py-1 rounded-lg border text-xs font-black tracking-wider font-mono-num shrink-0 ${badgeStyle}`}
-                      >
-                        {summary.badge}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {!isFreeEntryFee(tournament.entryFee) && (
+                          <span
+                            className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold flex items-center gap-1 ${
+                              participant.feeStatus === 'paid'
+                                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                                : participant.feeStatus === 'waived'
+                                ? 'bg-[#22D3EE]/15 text-[#22D3EE] border-[#22D3EE]/35'
+                                : participant.feeVerificationState === 'rejected'
+                                ? 'bg-rose-500/15 text-rose-300 border-rose-500/40'
+                                : 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                            }`}
+                          >
+                            <Ticket className="w-3 h-3" />
+                            <span>
+                              {getFeeStatusLabel(
+                                participant.feeStatus,
+                                tournament.entryFee,
+                                isAr
+                              )}
+                            </span>
+                          </span>
+                        )}
+                        <span
+                          className={`px-3 py-1 rounded-lg border text-xs font-black tracking-wider font-mono-num shrink-0 ${badgeStyle}`}
+                        >
+                          {summary.badge}
+                        </span>
+                      </div>
                     </div>
+
+                    {!isFreeEntryFee(tournament.entryFee) && (
+                      <div
+                        className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-[11px] ${
+                          participant.feeVerificationState === 'rejected' &&
+                          participant.feeStatus !== 'paid'
+                            ? 'bg-rose-500/10 border-rose-500/35'
+                            : 'bg-[#0E1222] border-white/[0.06]'
+                        }`}
+                      >
+                        <div className="text-slate-300 flex flex-wrap items-center gap-2">
+                          <span>
+                            {isAr ? 'الرسوم:' : 'Fee:'}{' '}
+                            <strong className="text-amber-300">
+                              {formatTeamEntryFeeBreakdown(
+                                tournament.entryFee,
+                                tournament.modeTag,
+                                isAr
+                              )}
+                            </strong>
+                          </span>
+                          <span>·</span>
+                          <span
+                            className={
+                              participant.feeStatus === 'paid'
+                                ? 'text-emerald-300 font-bold'
+                                : participant.feeVerificationState === 'rejected'
+                                ? 'text-rose-300 font-bold'
+                                : participant.feeVerificationState === 'under_review'
+                                ? 'text-[#22D3EE] font-bold'
+                                : 'text-amber-300 font-bold'
+                            }
+                          >
+                            {getFeeVerificationLabel(
+                              participant.feeVerificationState,
+                              participant.feeStatus,
+                              tournament.entryFee,
+                              isAr
+                            )}
+                          </span>
+                          <span>·</span>
+                          <span className="text-slate-400">
+                            {getPaymentMethodLabel(participant.paymentMethod, isAr)}
+                          </span>
+                          {participant.paymentRef && (
+                            <>
+                              <span>·</span>
+                              <span className="font-mono-num text-[#22D3EE]">
+                                {participant.paymentRef}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                        {onUpdateParticipantFeeStatus && (
+                          <button
+                            type="button"
+                            disabled={submitting}
+                            onClick={() =>
+                              void onUpdateParticipantFeeStatus(tournament.id, participant.id, {
+                                feeStatus:
+                                  participant.feeStatus === 'paid' ? 'pending' : 'paid',
+                              })
+                            }
+                            className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-bold transition-colors ${
+                              participant.feeStatus === 'paid'
+                                ? 'bg-white/5 hover:bg-amber-500/20 text-slate-300 hover:text-amber-200 border border-white/10'
+                                : 'bg-emerald-500 hover:bg-emerald-400 text-[#070811]'
+                            }`}
+                          >
+                            {participant.feeStatus === 'paid'
+                              ? isAr
+                                ? 'إلغاء تأكيد الدفع'
+                                : 'Mark Unpaid'
+                              : isAr
+                              ? 'تأكيد دفع الرسوم ✓'
+                              : 'Confirm Paid ✓'}
+                          </button>
+                        )}
+                      </div>
+                    )}
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                       {summary.members.map((member, mIdx) => (
