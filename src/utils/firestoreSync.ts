@@ -4,20 +4,21 @@ import {
   doc,
   getDoc,
   getDocs,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
   setDoc,
-  Timestamp,
   updateDoc,
   where,
+  writeBatch,
+  Timestamp,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../firebase.ts';
 import type {
   AdminPlayerSummary,
-  BracketMatch,
   BracketParticipant,
-  BracketRound,
+  FeeStatus,
   FeeVerificationState,
   FriendChatMessage,
   FriendRequest,
@@ -31,68 +32,59 @@ import type {
   Tournament,
 } from '../types.ts';
 import { filterOutDummyLiveFeed, isDummyLiveFeedItem } from './dummyFeed.ts';
-import { isValidEmailAddress, normalizeEmail, sanitizeWhatsappInput } from './validation.ts';
-
-function utf8ToHex(input: string): string {
-  const bytes = new TextEncoder().encode(input);
-  let out = '';
-  for (let i = 0; i < bytes.length; i++) {
-    out += bytes[i].toString(16).padStart(2, '0');
-  }
-  return out;
-}
-
-export function buildDirectoryLookupKey(prefix: 'h' | 'c', rawValue: string): string {
-  const normalized = rawValue.trim().replace(/^@+/, '').toLowerCase();
-  if (!normalized) return '';
-  return `${prefix}_${utf8ToHex(normalized)}`.slice(0, 128);
-}
-
-function isPlaceholderHandle(handle?: string): boolean {
-  const k = (handle || '').trim().replace(/^@+/, '').toLowerCase();
-  return !k || k === 'player_guest' || k === 'player';
-}
-
-function isPlaceholderCode(code?: string): boolean {
-  const k = (code || '').trim().toLowerCase();
-  return !k || k === 'arena-1042' || k === 'arena-player' || keyIsGuest(k);
-}
-
-function keyIsGuest(k: string): boolean {
-  return k === 'guest';
-}
-
-function isValidFirebaseDocId(id: string): boolean {
-  return typeof id === 'string' && id.length > 0 && id.length <= 128 && /^[a-zA-Z0-9_-]+$/.test(id);
-}
-
-function sanitizeDocId(raw: string, fallbackPrefix = 'doc'): string {
-  const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
-  return cleaned || `${fallbackPrefix}_${Date.now()}`;
-}
-
-function toIsoString(val: unknown): string {
-  if (val instanceof Timestamp) {
-    return val.toDate().toISOString();
-  }
-  if (val && typeof (val as { toDate?: () => Date }).toDate === 'function') {
-    try {
-      return (val as { toDate: () => Date }).toDate().toISOString();
-    } catch {
-      return new Date().toISOString();
-    }
-  }
-  if (typeof val === 'string' && val) return val;
-  return new Date().toISOString();
-}
 
 const BOOTSTRAPPED_ADMIN_EMAILS = new Set([
   'saeedyassin313@gmail.com',
   'arenapro185@gmail.com',
 ]);
 
+function isValidFirebaseDocId(id?: string): id is string {
+  return Boolean(id && /^[a-zA-Z0-9_-]{1,128}$/.test(id));
+}
+
+function sanitizeId(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 128);
+}
+
+function isPlaceholderHandle(handle?: string): boolean {
+  const clean = String(handle || '').trim().toLowerCase();
+  return !clean || clean === 'player_guest' || clean === 'guest';
+}
+
+function isPlaceholderCode(code?: string): boolean {
+  const clean = String(code || '').trim().toLowerCase();
+  return !clean || clean === 'arena-0000' || clean === 'guest';
+}
+
+function tsToIso(val: unknown): string {
+  if (val instanceof Timestamp) return val.toDate().toISOString();
+  if (typeof val === 'string') return val;
+  if (typeof val === 'object' && val !== null && 'toDate' in val && typeof (val as { toDate?: unknown }).toDate === 'function') {
+    try {
+      return (val as { toDate: () => Date }).toDate().toISOString();
+    } catch {
+      return new Date().toISOString();
+    }
+  }
+  return new Date().toISOString();
+}
+
+export function buildDirectoryLookupKey(prefix: 'h' | 'c', rawValue: string): string {
+  const clean = String(rawValue || '')
+    .trim()
+    .replace(/^@+/, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '');
+  return clean ? `${prefix}_${clean}` : '';
+}
+
 export function buildAdminEmailKey(email: string): string {
-  return normalizeEmail(email)
+  return String(email || '')
+    .trim()
+    .toLowerCase()
     .replace(/[^a-zA-Z0-9_-]/g, '_')
     .slice(0, 128);
 }
@@ -100,98 +92,85 @@ export function buildAdminEmailKey(email: string): string {
 export async function isCurrentUserFirestoreAdmin(): Promise<boolean> {
   const user = auth.currentUser;
   if (!user || !user.emailVerified) return false;
-  const emailLower = normalizeEmail(user.email || '');
-  if (BOOTSTRAPPED_ADMIN_EMAILS.has(emailLower)) {
-    return true;
-  }
-  if (emailLower) {
-    const emailKey = buildAdminEmailKey(emailLower);
-    if (isValidFirebaseDocId(emailKey)) {
-      try {
+  const email = (user.email || '').trim().toLowerCase();
+  if (BOOTSTRAPPED_ADMIN_EMAILS.has(email)) return true;
+
+  try {
+    if (isValidFirebaseDocId(user.uid)) {
+      const adminSnap = await getDoc(doc(db, 'admins', user.uid));
+      if (adminSnap.exists()) return true;
+    }
+    if (email) {
+      const emailKey = buildAdminEmailKey(email);
+      if (isValidFirebaseDocId(emailKey)) {
         const emailSnap = await getDoc(doc(db, 'adminEmails', emailKey));
         if (emailSnap.exists()) {
-          const docEmail = normalizeEmail(String(emailSnap.data()?.email || ''));
-          if (docEmail === emailLower) return true;
+          const data = emailSnap.data() as { email?: string };
+          if ((data.email || '').trim().toLowerCase() === email) return true;
         }
-      } catch {
-        // fallback check below
       }
     }
-  }
-  if (!isValidFirebaseDocId(user.uid)) return false;
-  try {
-    const snap = await getDoc(doc(db, 'admins', user.uid));
-    return snap.exists();
   } catch {
     return false;
   }
+  return false;
 }
 
 export async function syncProfileAndDirectoryToFirestore(profile: PlayerProfile): Promise<void> {
   const user = auth.currentUser;
-  if (!user || !user.emailVerified || user.uid !== profile.id) return;
+  if (!user || !user.emailVerified || !isValidFirebaseDocId(user.uid)) return;
 
-  const cleanHandle = (profile.handle || '').trim().replace(/^@+/, '').slice(0, 50);
-  const cleanName = (profile.displayName || cleanHandle || 'Player').trim().slice(0, 80);
-  const cleanCode = (profile.playerCode || '').trim().slice(0, 32);
-  const cleanEmail = (profile.email || user.email || '').trim().slice(0, 120);
-  const cleanWhatsapp = sanitizeWhatsappInput(
-    profile.whatsappNumber || profile.phoneOrDiscord || ''
-  );
-  const cleanCity = (profile.city || 'القاهرة').trim().slice(0, 60);
+  const displayName = (profile.displayName || '').trim().slice(0, 80);
+  const handle = (profile.handle || '').trim().replace(/^@+/, '').slice(0, 50);
+  if (!displayName || !handle || isPlaceholderHandle(handle)) return;
 
-  if (!cleanHandle || !cleanName) return;
+  const playerCode = (profile.playerCode || '').trim().slice(0, 32);
+  const email = (profile.email || user.email || '').trim().slice(0, 120);
+  const whatsappNumber = (profile.whatsappNumber || profile.phoneOrDiscord || '').trim().slice(0, 32);
+  const city = (profile.city || 'القاهرة').trim().slice(0, 60);
 
-  const userDocPath = `users/${user.uid}`;
+  const userPath = `users/${user.uid}`;
   try {
     await setDoc(
       doc(db, 'users', user.uid),
       {
         uid: user.uid,
-        displayName: cleanName,
-        handle: cleanHandle,
-        ...(cleanCode ? { playerCode: cleanCode } : {}),
-        email: cleanEmail,
-        whatsappNumber: cleanWhatsapp,
-        city: cleanCity,
+        displayName,
+        handle,
+        ...(playerCode ? { playerCode } : {}),
+        ...(email ? { email } : {}),
+        whatsappNumber,
+        city,
         onboardingCompleted: Boolean(profile.onboardingCompleted),
         updatedAt: serverTimestamp(),
       },
       { merge: true }
     );
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, userDocPath);
+    handleFirestoreError(err, OperationType.WRITE, userPath);
   }
 
-  if (isPlaceholderHandle(cleanHandle) || isPlaceholderCode(cleanCode)) return;
+  const keys: string[] = [];
+  const hKey = buildDirectoryLookupKey('h', handle);
+  if (hKey && isValidFirebaseDocId(hKey)) keys.push(hKey);
+  if (playerCode && !isPlaceholderCode(playerCode)) {
+    const cKey = buildDirectoryLookupKey('c', playerCode);
+    if (cKey && isValidFirebaseDocId(cKey)) keys.push(cKey);
+  }
 
-  const handleKey = buildDirectoryLookupKey('h', cleanHandle);
-  const codeKey = buildDirectoryLookupKey('c', cleanCode);
-  for (const lookupKey of [handleKey, codeKey]) {
-    if (!lookupKey || !isValidFirebaseDocId(lookupKey)) continue;
+  for (const lookupKey of keys) {
     const dirPath = `playerDirectory/${lookupKey}`;
     try {
-      const ref = doc(db, 'playerDirectory', lookupKey);
-      const snap = await getDoc(ref);
-      if (!snap.exists()) {
-        await setDoc(ref, {
-          lookupKey,
-          uid: user.uid,
-          displayName: cleanName,
-          handle: cleanHandle,
-          playerCode: cleanCode,
-          updatedAt: serverTimestamp(),
-        });
-      } else if (snap.data()?.uid === user.uid) {
-        await updateDoc(ref, {
-          displayName: cleanName,
-          handle: cleanHandle,
-          playerCode: cleanCode,
-          updatedAt: serverTimestamp(),
-        });
-      }
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, dirPath);
+      await setDoc(doc(db, 'playerDirectory', lookupKey), {
+        lookupKey,
+        uid: user.uid,
+        displayName,
+        handle,
+        playerCode: playerCode || 'ARENA-USER',
+        updatedAt: serverTimestamp(),
+      });
+    } catch {
+      // ignore if another account already holds this lookup key
     }
   }
 }
@@ -212,7 +191,6 @@ export async function lookupDirectoryInFirestore(rawQuery: string): Promise<{
   ].filter((k) => Boolean(k) && isValidFirebaseDocId(k));
 
   for (const key of candidates) {
-    const dirPath = `playerDirectory/${key}`;
     try {
       const snap = await getDoc(doc(db, 'playerDirectory', key));
       if (snap.exists()) {
@@ -222,17 +200,17 @@ export async function lookupDirectoryInFirestore(rawQuery: string): Promise<{
           displayName?: string;
           playerCode?: string;
         };
-        if (d.uid && d.handle && d.playerCode) {
+        if (d.uid && d.handle) {
           return {
             uid: d.uid,
             handle: d.handle,
             displayName: d.displayName || d.handle,
-            playerCode: d.playerCode,
+            playerCode: d.playerCode || '',
           };
         }
       }
-    } catch (err) {
-      handleFirestoreError(err, OperationType.GET, dirPath);
+    } catch {
+      // continue to next candidate
     }
   }
   return null;
@@ -240,52 +218,50 @@ export async function lookupDirectoryInFirestore(rawQuery: string): Promise<{
 
 export async function mirrorFriendRequestCreateToFirestore(req: FriendRequest): Promise<void> {
   const user = auth.currentUser;
-  if (!user || !user.emailVerified || user.uid !== req.fromUid) return;
-  if (!isValidFirebaseDocId(req.id) || !isValidFirebaseDocId(req.fromUid) || !isValidFirebaseDocId(req.toUid)) {
+  if (!user || !user.emailVerified || req.fromUid !== user.uid) return;
+  const requestId = sanitizeId(req.id);
+  if (!isValidFirebaseDocId(requestId) || !isValidFirebaseDocId(req.fromUid) || !isValidFirebaseDocId(req.toUid)) {
     return;
   }
-  const reqPath = `friendRequests/${req.id}`;
+
+  const reqPath = `friendRequests/${requestId}`;
   try {
-    const ref = doc(db, 'friendRequests', req.id);
-    const snap = await getDoc(ref);
-    if (!snap.exists()) {
-      await setDoc(ref, {
-        id: req.id,
-        fromUid: req.fromUid,
-        fromHandle: req.fromHandle.slice(0, 50),
-        fromName: (req.fromName || req.fromHandle).slice(0, 80),
-        fromPlayerCode: (req.fromPlayerCode || 'ARENA-PLAYER').slice(0, 32),
-        toUid: req.toUid,
-        toHandle: req.toHandle.slice(0, 50),
-        toName: (req.toName || req.toHandle).slice(0, 80),
-        toPlayerCode: (req.toPlayerCode || 'ARENA-PLAYER').slice(0, 32),
-        role: (req.role || 'صديق').slice(0, 40),
-        status: req.status,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
+    await setDoc(doc(db, 'friendRequests', requestId), {
+      id: requestId,
+      fromUid: req.fromUid,
+      fromHandle: (req.fromHandle || '').slice(0, 50),
+      fromName: (req.fromName || req.fromHandle || '').slice(0, 80),
+      ...(req.fromPlayerCode ? { fromPlayerCode: req.fromPlayerCode.slice(0, 32) } : {}),
+      toUid: req.toUid,
+      toHandle: (req.toHandle || '').slice(0, 50),
+      toName: (req.toName || req.toHandle || '').slice(0, 80),
+      ...(req.toPlayerCode ? { toPlayerCode: req.toPlayerCode.slice(0, 32) } : {}),
+      ...(req.role ? { role: req.role.slice(0, 40) } : {}),
+      status: 'pending',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, reqPath);
   }
 }
 
 export async function mirrorFriendRequestRespondToFirestore(
-  requestId: string,
-  status: 'accepted' | 'declined'
+  reqId: string,
+  status: 'accepted' | 'rejected' | 'declined'
 ): Promise<void> {
   const user = auth.currentUser;
-  if (!user || !user.emailVerified || !isValidFirebaseDocId(requestId)) return;
+  if (!user || !user.emailVerified) return;
+  const requestId = sanitizeId(reqId);
+  if (!isValidFirebaseDocId(requestId)) return;
+
+  const normalizedStatus = status === 'accepted' ? 'accepted' : 'declined';
   const reqPath = `friendRequests/${requestId}`;
   try {
-    const ref = doc(db, 'friendRequests', requestId);
-    const snap = await getDoc(ref);
-    if (snap.exists() && snap.data()?.status === 'pending') {
-      await updateDoc(ref, {
-        status,
-        updatedAt: serverTimestamp(),
-      });
-    }
+    await updateDoc(doc(db, 'friendRequests', requestId), {
+      status: normalizedStatus,
+      updatedAt: serverTimestamp(),
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, reqPath);
   }
@@ -293,26 +269,34 @@ export async function mirrorFriendRequestRespondToFirestore(
 
 export async function mirrorFriendEdgeToFirestore(
   ownerUid: string,
-  friend: { uid: string; handle: string; name: string; role?: string; playerCode?: string; requestId?: string }
+  member: {
+    uid: string;
+    handle: string;
+    name: string;
+    playerCode?: string;
+    role?: string;
+    requestId?: string;
+  }
 ): Promise<void> {
   const user = auth.currentUser;
   if (!user || !user.emailVerified || user.uid !== ownerUid) return;
-  if (!isValidFirebaseDocId(ownerUid) || !isValidFirebaseDocId(friend.uid) || ownerUid === friend.uid) {
+  if (!isValidFirebaseDocId(ownerUid) || !isValidFirebaseDocId(member.uid) || ownerUid === member.uid) {
     return;
   }
-  const path = `users/${ownerUid}/friends/${friend.uid}`;
+
+  const edgePath = `users/${ownerUid}/friends/${member.uid}`;
   try {
-    await setDoc(doc(db, 'users', ownerUid, 'friends', friend.uid), {
-      uid: friend.uid,
-      handle: friend.handle.slice(0, 50),
-      name: (friend.name || friend.handle).slice(0, 80),
-      role: (friend.role || 'صديق').slice(0, 40),
-      playerCode: (friend.playerCode || '').slice(0, 32),
-      requestId: (friend.requestId || '').slice(0, 128),
+    await setDoc(doc(db, 'users', ownerUid, 'friends', member.uid), {
+      uid: member.uid,
+      handle: (member.handle || '').slice(0, 50),
+      name: (member.name || member.handle || '').slice(0, 80),
+      ...(member.role ? { role: member.role.slice(0, 40) } : {}),
+      ...(member.playerCode ? { playerCode: member.playerCode.slice(0, 32) } : {}),
+      ...(member.requestId ? { requestId: member.requestId.slice(0, 128) } : {}),
       addedAt: serverTimestamp(),
     });
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, path);
+    handleFirestoreError(err, OperationType.WRITE, edgePath);
   }
 }
 
@@ -323,11 +307,12 @@ export async function deleteFriendEdgeFromFirestore(
   const user = auth.currentUser;
   if (!user || !user.emailVerified || user.uid !== ownerUid) return;
   if (!isValidFirebaseDocId(ownerUid) || !isValidFirebaseDocId(friendUid)) return;
-  const path = `users/${ownerUid}/friends/${friendUid}`;
+
+  const edgePath = `users/${ownerUid}/friends/${friendUid}`;
   try {
     await deleteDoc(doc(db, 'users', ownerUid, 'friends', friendUid));
   } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, path);
+    handleFirestoreError(err, OperationType.DELETE, edgePath);
   }
 }
 
@@ -340,390 +325,220 @@ export async function loadCloudUserBundle(uid: string): Promise<{
     return { friends: [], friendRequests: [] };
   }
 
-  const friendsMap = new Map<string, TeamMember>();
-  const friendsPath = `users/${uid}/friends`;
+  const friends: TeamMember[] = [];
+  const friendRequests: FriendRequest[] = [];
+  const seenReqIds = new Set<string>();
+
   try {
-    const friendsSnap = await getDocs(collection(db, 'users', uid, 'friends'));
+    const friendsSnap = await getDocs(
+      query(collection(db, 'users', uid, 'friends'), limit(100))
+    );
     for (const d of friendsSnap.docs) {
       const data = d.data() as {
         uid?: string;
         handle?: string;
         name?: string;
         role?: string;
-        addedAt?: unknown;
+        playerCode?: string;
       };
       if (data.uid && data.handle) {
-        friendsMap.set(data.uid, {
-          id: `m-${data.uid}`,
+        friends.push({
+          id: d.id,
           uid: data.uid,
-          name: data.name || data.handle,
           handle: data.handle,
-          role: data.role || 'صديق',
+          name: data.name || data.handle,
+          role: data.role || 'عضو',
           verified: true,
         });
       }
     }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, friendsPath);
+  } catch {
+    // non-fatal
   }
 
-  const requestsMap = new Map<string, FriendRequest>();
-  const reqColPath = 'friendRequests';
-  try {
-    const [incomingSnap, outgoingSnap] = await Promise.all([
-      getDocs(query(collection(db, 'friendRequests'), where('toUid', '==', uid))),
-      getDocs(query(collection(db, 'friendRequests'), where('fromUid', '==', uid))),
-    ]);
-
-    for (const snap of [incomingSnap, outgoingSnap]) {
-      for (const docSnap of snap.docs) {
-        const d = docSnap.data() as Record<string, unknown>;
-        const reqObj: FriendRequest = {
-          id: String(d.id || docSnap.id),
-          fromUid: String(d.fromUid || ''),
-          fromHandle: String(d.fromHandle || ''),
-          fromName: String(d.fromName || d.fromHandle || ''),
-          fromPlayerCode: String(d.fromPlayerCode || 'ARENA-PLAYER'),
-          toUid: String(d.toUid || ''),
-          toHandle: String(d.toHandle || ''),
-          toName: String(d.toName || d.toHandle || ''),
-          toPlayerCode: String(d.toPlayerCode || 'ARENA-PLAYER'),
-          role: d.role ? String(d.role) : 'صديق',
-          status:
-            d.status === 'accepted' || d.status === 'declined' ? d.status : 'pending',
-          createdAt: toIsoString(d.createdAt),
-          respondedAt: d.status !== 'pending' ? toIsoString(d.updatedAt) : undefined,
-        };
-        requestsMap.set(reqObj.id, reqObj);
-
-        if (reqObj.status === 'accepted') {
-          const isSender = reqObj.fromUid === uid;
-          const peerUid = isSender ? reqObj.toUid : reqObj.fromUid;
-          const peerHandle = isSender ? reqObj.toHandle : reqObj.fromHandle;
-          const peerName = isSender ? reqObj.toName : reqObj.fromName;
-          const peerCode = isSender ? reqObj.toPlayerCode : reqObj.fromPlayerCode;
-          if (peerUid && !friendsMap.has(peerUid)) {
-            friendsMap.set(peerUid, {
-              id: `m-${peerUid}`,
-              uid: peerUid,
-              name: peerName,
-              handle: peerHandle,
-              role: reqObj.role || 'صديق',
-              verified: true,
-            });
-            mirrorFriendEdgeToFirestore(uid, {
-              uid: peerUid,
-              handle: peerHandle,
-              name: peerName,
-              role: reqObj.role || 'صديق',
-              playerCode: peerCode,
-              requestId: reqObj.id,
-            }).catch(() => {});
-          }
-        }
+  for (const field of ['fromUid', 'toUid'] as const) {
+    try {
+      const reqSnap = await getDocs(
+        query(collection(db, 'friendRequests'), where(field, '==', uid), limit(100))
+      );
+      for (const d of reqSnap.docs) {
+        if (seenReqIds.has(d.id)) continue;
+        seenReqIds.add(d.id);
+        const r = d.data() as Record<string, unknown>;
+        friendRequests.push({
+          id: String(r.id || d.id),
+          fromUid: String(r.fromUid || ''),
+          fromHandle: String(r.fromHandle || ''),
+          fromName: String(r.fromName || ''),
+          fromPlayerCode: typeof r.fromPlayerCode === 'string' ? r.fromPlayerCode : '',
+          toUid: String(r.toUid || ''),
+          toHandle: String(r.toHandle || ''),
+          toName: String(r.toName || ''),
+          toPlayerCode: typeof r.toPlayerCode === 'string' ? r.toPlayerCode : '',
+          ...(typeof r.role === 'string' ? { role: r.role } : {}),
+          status: r.status === 'accepted' ? 'accepted' : r.status === 'declined' ? 'declined' : 'pending',
+          createdAt: tsToIso(r.createdAt),
+        });
       }
+    } catch {
+      // non-fatal
     }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, reqColPath);
   }
 
-  return {
-    friends: Array.from(friendsMap.values()),
-    friendRequests: Array.from(requestsMap.values()),
-  };
-}
-
-// =====================================================================
-// Persistent Platform Cloud Sync (Tournaments, Games, Registrations, Feed, Submissions)
-// =====================================================================
-
-function sanitizeParticipantForCloud(p: BracketParticipant | null): Record<string, unknown> | null {
-  if (!p) return null;
-  const cleanRoster = Array.isArray(p.rosterMembers)
-    ? p.rosterMembers.slice(0, 6).map((rm) => ({
-        name: String(rm.name || '').slice(0, 80),
-        ...(rm.username ? { username: String(rm.username).slice(0, 50) } : {}),
-        ...(rm.role ? { role: String(rm.role).slice(0, 40) } : {}),
-      }))
-    : undefined;
-
-  const cleanCheckedIn = Array.isArray(p.checkedInHandles)
-    ? p.checkedInHandles
-        .slice(0, 6)
-        .map((h) => String(h || '').trim().replace(/^@+/, '').slice(0, 50))
-        .filter(Boolean)
-    : undefined;
-
-  return {
-    id: String(p.id).slice(0, 128),
-    name: String(p.name || '').slice(0, 120),
-    ...(p.teamName ? { teamName: String(p.teamName).slice(0, 120) } : {}),
-    username: String(p.username || '').slice(0, 50),
-    ...(p.teammateUsername ? { teammateUsername: String(p.teammateUsername).slice(0, 50) } : {}),
-    ...(cleanRoster && cleanRoster.length > 0 ? { rosterMembers: cleanRoster } : {}),
-    ...(cleanCheckedIn && cleanCheckedIn.length > 0 ? { checkedInHandles: cleanCheckedIn } : {}),
-    ...(p.registeredByUid ? { registeredByUid: String(p.registeredByUid).slice(0, 128) } : {}),
-    groupName: String(p.groupName || 'المجموعة أ').slice(0, 60),
-    seed: Number(p.seed) || 1,
-    gameId: String(p.gameId || '').slice(0, 50),
-    isTeam: Boolean(p.isTeam),
-    ...(p.isDummy ? { isDummy: true } : {}),
-  };
-}
-
-function sanitizeMatchForCloud(m: BracketMatch): Record<string, unknown> {
-  return {
-    id: String(m.id).slice(0, 128),
-    roundIndex: Number(m.roundIndex) || 0,
-    matchNumber: Number(m.matchNumber) || 1,
-    groupName: String(m.groupName || '').slice(0, 60),
-    ...(typeof m.seatA === 'number' ? { seatA: m.seatA } : {}),
-    ...(typeof m.seatB === 'number' ? { seatB: m.seatB } : {}),
-    ...(typeof m.tieIndex === 'number' ? { tieIndex: m.tieIndex } : {}),
-    ...(m.isThirdPlace ? { isThirdPlace: true } : {}),
-    ...(m.leg ? { leg: m.leg } : {}),
-    ...(m.scheduledAt ? { scheduledAt: String(m.scheduledAt).slice(0, 120) } : {}),
-    ...(typeof m.scheduledAtMs === 'number' && Number.isFinite(m.scheduledAtMs)
-      ? { scheduledAtMs: m.scheduledAtMs }
-      : {}),
-    ...(m.scheduledDate ? { scheduledDate: String(m.scheduledDate).slice(0, 20) } : {}),
-    ...(m.scheduledTime ? { scheduledTime: String(m.scheduledTime).slice(0, 20) } : {}),
-    ...(m.scheduledPeriod ? { scheduledPeriod: m.scheduledPeriod } : {}),
-    ...(m.scheduledDay ? { scheduledDay: String(m.scheduledDay).slice(0, 30) } : {}),
-    ...(m.pairKey ? { pairKey: String(m.pairKey).slice(0, 160) } : {}),
-    participantA: sanitizeParticipantForCloud(m.participantA),
-    participantB: sanitizeParticipantForCloud(m.participantB),
-    scoreA: typeof m.scoreA === 'number' ? m.scoreA : null,
-    scoreB: typeof m.scoreB === 'number' ? m.scoreB : null,
-    winnerId: m.winnerId ? String(m.winnerId).slice(0, 128) : null,
-    ...(m.tieWinnerId ? { tieWinnerId: String(m.tieWinnerId).slice(0, 128) } : {}),
-    status: m.status || 'upcoming',
-  };
-}
-
-function sanitizeRoundsForCloud(rounds: BracketRound[]): Record<string, unknown>[] {
-  return (rounds || []).slice(0, 10).map((r) => ({
-    roundIndex: Number(r.roundIndex) || 0,
-    nameAr: String(r.nameAr || '').slice(0, 120),
-    matches: (r.matches || []).map(sanitizeMatchForCloud),
-  }));
+  return { friends, friendRequests };
 }
 
 export async function syncTournamentToFirestore(tournament: Tournament): Promise<void> {
   if (!(await isCurrentUserFirestoreAdmin())) return;
-  if (!isValidFirebaseDocId(tournament.id)) return;
+  const tid = sanitizeId(tournament.id);
+  if (!isValidFirebaseDocId(tid)) return;
 
-  const docPath = `tournaments/${tournament.id}`;
-  const cleanRules = (tournament.rules || [])
-    .map((r) => String(r).trim().slice(0, 300))
-    .filter(Boolean)
-    .slice(0, 40);
-
-  const updatablePayload: Record<string, unknown> = {
-    title: String(tournament.title || 'Tournament').trim().slice(0, 160),
-    gameSlug:
-      tournament.gameSlug === 'ctr' || tournament.gameSlug === 'fc27'
-        ? tournament.gameSlug
-        : 'custom',
-    customGameName: tournament.customGameName
-      ? String(tournament.customGameName).trim().slice(0, 120)
-      : null,
-    modeTag:
-      tournament.modeTag === '2v2' || tournament.modeTag === '4v4'
-        ? tournament.modeTag
-        : '1v1',
-    formatLabel: String(tournament.formatLabel || '').slice(0, 120),
-    venueName: String(tournament.venueName || '').slice(0, 160),
-    prizePool: String(tournament.prizePool || '').slice(0, 120),
-    entryFee: String(tournament.entryFee || 'مجاني').slice(0, 60),
-    feePaymentNote: tournament.feePaymentNote
-      ? String(tournament.feePaymentNote).trim().slice(0, 240)
-      : null,
-    maxSlots: Math.min(64, Math.max(4, Number(tournament.maxSlots) || 32)),
-    registeredCount: Math.min(64, Math.max(0, Number(tournament.registeredCount) || 0)),
-    registrationOpen: Boolean(tournament.registrationOpen),
-    resultsEntryOpen: Boolean(tournament.resultsEntryOpen),
-    lastAiMatchupSummary: tournament.lastAiMatchupSummary
-      ? String(tournament.lastAiMatchupSummary).slice(0, 1000)
-      : null,
-    status:
-      tournament.status === 'ongoing' || tournament.status === 'completed'
-        ? tournament.status
-        : 'open',
-    isFeatured: Boolean(tournament.isFeatured),
-    entryType: tournament.entryType === 'team' ? 'team' : 'solo',
-    rules: cleanRules,
-    winnerName: tournament.winnerName ? String(tournament.winnerName).slice(0, 120) : null,
-    rounds: sanitizeRoundsForCloud(tournament.rounds),
-    updatedAtMs: Number(tournament.updatedAtMs) || Date.now(),
-    updatedAt: serverTimestamp(),
-  };
-
+  const docPath = `tournaments/${tid}`;
   try {
-    const ref = doc(db, 'tournaments', tournament.id);
-    const snap = await getDoc(ref);
-    if (!snap.exists()) {
-      await setDoc(ref, {
-        id: tournament.id,
-        ...updatablePayload,
-        createdAt: serverTimestamp(),
-      });
-    } else {
-      await updateDoc(ref, updatablePayload);
-    }
+    const existing = await getDoc(doc(db, 'tournaments', tid));
+    await setDoc(doc(db, 'tournaments', tid), {
+      id: tid,
+      title: (tournament.title || '').slice(0, 160),
+      gameSlug: tournament.gameSlug,
+      ...(tournament.customGameName ? { customGameName: tournament.customGameName.slice(0, 120) } : {}),
+      modeTag: tournament.modeTag,
+      ...(tournament.formatLabel ? { formatLabel: tournament.formatLabel.slice(0, 120) } : {}),
+      ...(tournament.venueName ? { venueName: tournament.venueName.slice(0, 160) } : {}),
+      ...(tournament.prizePool ? { prizePool: tournament.prizePool.slice(0, 120) } : {}),
+      ...(tournament.entryFee !== undefined ? { entryFee: tournament.entryFee ? tournament.entryFee.slice(0, 60) : null } : {}),
+      ...(tournament.feePaymentNote !== undefined ? { feePaymentNote: tournament.feePaymentNote ? tournament.feePaymentNote.slice(0, 240) : null } : {}),
+      maxSlots: Math.max(4, Math.min(64, Number(tournament.maxSlots) || 16)),
+      registeredCount: Math.max(0, Math.min(64, Number(tournament.registeredCount) || 0)),
+      registrationOpen: Boolean(tournament.registrationOpen),
+      resultsEntryOpen: Boolean(tournament.resultsEntryOpen),
+      ...(tournament.lastAiMatchupSummary ? { lastAiMatchupSummary: tournament.lastAiMatchupSummary.slice(0, 1000) } : {}),
+      status: tournament.status,
+      isFeatured: Boolean(tournament.isFeatured),
+      entryType: tournament.entryType,
+      rules: Array.isArray(tournament.rules) ? tournament.rules.slice(0, 40).map((r) => String(r).slice(0, 300)) : [],
+      ...(tournament.winnerName ? { winnerName: tournament.winnerName.slice(0, 120) } : {}),
+      rounds: Array.isArray(tournament.rounds) ? tournament.rounds.slice(0, 10) : [],
+      updatedAtMs: Date.now(),
+      createdAt: existing.exists() && existing.data().createdAt ? existing.data().createdAt : serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, docPath);
   }
 }
 
 export async function deleteLiveFeedItemsFromFirestore(feedIds: string[]): Promise<void> {
-  if (!(await isCurrentUserFirestoreAdmin())) return;
-  const validIds = Array.from(new Set(feedIds.filter((id) => isValidFirebaseDocId(id))));
-  for (const id of validIds) {
-    await deleteDoc(doc(db, 'liveFeed', id)).catch(() => {});
+  if (!feedIds.length || !(await isCurrentUserFirestoreAdmin())) return;
+  try {
+    const batch = writeBatch(db);
+    for (const id of feedIds.slice(0, 200)) {
+      const cleanId = sanitizeId(id);
+      if (isValidFirebaseDocId(cleanId)) {
+        batch.delete(doc(db, 'liveFeed', cleanId));
+      }
+    }
+    await batch.commit();
+  } catch {
+    // non-fatal
   }
 }
 
 export async function deleteAllLiveFeedFromFirestore(tournamentId?: string): Promise<void> {
   if (!(await isCurrentUserFirestoreAdmin())) return;
   try {
-    const snap = tournamentId
-      ? await getDocs(query(collection(db, 'liveFeed'), where('tournamentId', '==', tournamentId)))
-      : await getDocs(collection(db, 'liveFeed'));
-    for (const d of snap.docs) {
-      await deleteDoc(d.ref).catch(() => {});
-    }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, 'liveFeed');
+    const q = tournamentId
+      ? query(collection(db, 'liveFeed'), where('tournamentId', '==', tournamentId), limit(200))
+      : query(collection(db, 'liveFeed'), limit(200));
+    const snap = await getDocs(q);
+    if (snap.empty) return;
+    const batch = writeBatch(db);
+    snap.docs.forEach((d) => batch.delete(d.ref));
+    await batch.commit();
+  } catch {
+    // non-fatal
   }
 }
 
-export async function purgeDummyLiveFeedFromFirestore(
-  tournaments: Tournament[] = []
-): Promise<number> {
-  if (!(await isCurrentUserFirestoreAdmin())) return 0;
+export async function purgeDummyLiveFeedFromFirestore(tournaments: Tournament[] = []): Promise<void> {
+  if (!(await isCurrentUserFirestoreAdmin())) return;
   try {
-    const snap = await getDocs(collection(db, 'liveFeed'));
-    let removed = 0;
+    const snap = await getDocs(query(collection(db, 'liveFeed'), limit(200)));
+    const idsToDelete: string[] = [];
     for (const d of snap.docs) {
-      const data = d.data() as Record<string, unknown>;
-      const item: LiveFeedItem = {
-        id: String(data.id || d.id),
-        tournamentId: String(data.tournamentId || ''),
-        tournamentTitle: String(data.tournamentTitle || ''),
-        gameName: String(data.gameName || ''),
-        roundName: String(data.roundName || ''),
-        matchNumber: Number(data.matchNumber) || 1,
-        groupName: String(data.groupName || ''),
-        participantAName: String(data.participantAName || ''),
-        participantBName: String(data.participantBName || ''),
-        scoreA: Number(data.scoreA) || 0,
-        scoreB: Number(data.scoreB) || 0,
-        winnerName: String(data.winnerName || ''),
-        approvedAt: String(data.approvedAt || ''),
-      };
+      const item = { id: d.id, ...(d.data() as Record<string, unknown>) } as unknown as LiveFeedItem;
       if (isDummyLiveFeedItem(item, tournaments)) {
-        await deleteDoc(d.ref).catch(() => {});
-        removed++;
+        idsToDelete.push(d.id);
       }
     }
-    return removed;
+    if (idsToDelete.length > 0) {
+      await deleteLiveFeedItemsFromFirestore(idsToDelete);
+    }
   } catch {
-    return 0;
+    // non-fatal
   }
 }
 
 export async function deleteTournamentFromFirestore(tournamentId: string): Promise<void> {
   if (!(await isCurrentUserFirestoreAdmin())) return;
-  if (!isValidFirebaseDocId(tournamentId)) return;
-
-  const docPath = `tournaments/${tournamentId}`;
+  const tid = sanitizeId(tournamentId);
+  if (!isValidFirebaseDocId(tid)) return;
   try {
-    const regSnap = await getDocs(collection(db, 'tournaments', tournamentId, 'registrations'));
-    for (const r of regSnap.docs) {
-      await deleteDoc(r.ref).catch(() => {});
-    }
-    await deleteAllLiveFeedFromFirestore(tournamentId);
-    await deleteDoc(doc(db, 'tournaments', tournamentId));
+    await deleteDoc(doc(db, 'tournaments', tid));
   } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, docPath);
+    handleFirestoreError(err, OperationType.DELETE, `tournaments/${tid}`);
   }
 }
 
 export async function syncGameToFirestore(game: GameInfo): Promise<void> {
   if (!(await isCurrentUserFirestoreAdmin())) return;
-  if (!isValidFirebaseDocId(game.slug)) return;
-
-  const docPath = `games/${game.slug}`;
-  const cleanRules = (game.rulesHighlights || [])
-    .map((r) => String(r).trim().slice(0, 300))
-    .filter(Boolean)
-    .slice(0, 40);
-
-  const updatablePayload = {
-    nameAr: String(game.nameAr || game.nameEn).slice(0, 80),
-    nameEn: String(game.nameEn || game.nameAr).slice(0, 80),
-    modeLabel: String(game.modeLabel || '').slice(0, 120),
-    scoringSystem: String(game.scoringSystem || '').slice(0, 160),
-    teamSize: Math.min(10, Math.max(1, Number(game.teamSize) || 1)),
-    imageUrl: String(game.imageUrl || '').slice(0, 400),
-    activePlayersCount: Math.max(0, Number(game.activePlayersCount) || 0),
-    summary: String(game.summary || '').slice(0, 500),
-    rulesHighlights: cleanRules,
-    updatedAtMs: Number(game.updatedAtMs) || Date.now(),
-    updatedAt: serverTimestamp(),
-  };
-
+  const slug = sanitizeId(game.slug);
+  if (!isValidFirebaseDocId(slug)) return;
   try {
-    const ref = doc(db, 'games', game.slug);
-    const snap = await getDoc(ref);
-    if (!snap.exists()) {
-      await setDoc(ref, {
-        slug: game.slug,
-        ...updatablePayload,
-      });
-    } else {
-      await updateDoc(ref, updatablePayload);
-    }
+    await setDoc(doc(db, 'games', slug), {
+      slug: game.slug,
+      nameAr: (game.nameAr || '').slice(0, 80),
+      nameEn: (game.nameEn || '').slice(0, 80),
+      ...(game.modeLabel ? { modeLabel: game.modeLabel.slice(0, 120) } : {}),
+      ...(game.scoringSystem ? { scoringSystem: game.scoringSystem.slice(0, 160) } : {}),
+      ...(typeof game.teamSize === 'number' ? { teamSize: game.teamSize } : {}),
+      ...(game.imageUrl ? { imageUrl: game.imageUrl.slice(0, 400) } : {}),
+      ...(typeof game.activePlayersCount === 'number' ? { activePlayersCount: game.activePlayersCount } : {}),
+      ...(game.summary ? { summary: game.summary.slice(0, 500) } : {}),
+      rulesHighlights: Array.isArray(game.rulesHighlights)
+        ? game.rulesHighlights.slice(0, 40).map((r) => String(r).slice(0, 300))
+        : [],
+      updatedAtMs: Date.now(),
+      updatedAt: serverTimestamp(),
+    });
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, docPath);
+    handleFirestoreError(err, OperationType.WRITE, `games/${slug}`);
   }
 }
 
 export async function syncLiveFeedItemToFirestore(item: LiveFeedItem): Promise<void> {
   if (!(await isCurrentUserFirestoreAdmin())) return;
-  if (!isValidFirebaseDocId(item.id) || !isValidFirebaseDocId(item.tournamentId)) return;
-
-  const docPath = `liveFeed/${item.id}`;
-  const updatablePayload = {
-    tournamentTitle: String(item.tournamentTitle || '').slice(0, 160),
-    gameName: String(item.gameName || '').slice(0, 100),
-    roundName: String(item.roundName || '').slice(0, 100),
-    matchNumber: Number(item.matchNumber) || 1,
-    groupName: String(item.groupName || '').slice(0, 60),
-    participantAName: String(item.participantAName || '').slice(0, 120),
-    participantBName: String(item.participantBName || '').slice(0, 120),
-    scoreA: Number(item.scoreA) || 0,
-    scoreB: Number(item.scoreB) || 0,
-    winnerName: String(item.winnerName || '').slice(0, 120),
-    approvedAt: String(item.approvedAt || new Date().toISOString()).slice(0, 60),
-    updatedAt: serverTimestamp(),
-  };
-
+  const id = sanitizeId(item.id);
+  const tid = sanitizeId(item.tournamentId);
+  if (!isValidFirebaseDocId(id) || !isValidFirebaseDocId(tid)) return;
   try {
-    const ref = doc(db, 'liveFeed', item.id);
-    const snap = await getDoc(ref);
-    if (!snap.exists()) {
-      await setDoc(ref, {
-        id: item.id,
-        tournamentId: item.tournamentId,
-        ...updatablePayload,
-      });
-    } else {
-      await updateDoc(ref, updatablePayload);
-    }
+    await setDoc(doc(db, 'liveFeed', id), {
+      id,
+      tournamentId: tid,
+      tournamentTitle: (item.tournamentTitle || '').slice(0, 160),
+      gameName: (item.gameName || '').slice(0, 100),
+      roundName: (item.roundName || '').slice(0, 100),
+      matchNumber: Number(item.matchNumber) || 1,
+      groupName: (item.groupName || '').slice(0, 60),
+      participantAName: (item.participantAName || '').slice(0, 120),
+      participantBName: (item.participantBName || '').slice(0, 120),
+      scoreA: Number(item.scoreA) || 0,
+      scoreB: Number(item.scoreB) || 0,
+      winnerName: (item.winnerName || '').slice(0, 120),
+      approvedAt: (item.approvedAt || new Date().toISOString()).slice(0, 60),
+      updatedAt: serverTimestamp(),
+    });
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, docPath);
+    handleFirestoreError(err, OperationType.WRITE, `liveFeed/${id}`);
   }
 }
 
@@ -735,6 +550,36 @@ export interface CloudRegistrationRecord {
   assignedSeatIndex?: number;
 }
 
+function sanitizeParticipantForCloud(
+  participant: BracketParticipant,
+  includePaymentMeta: boolean
+): Record<string, unknown> {
+  const base: Record<string, unknown> = {
+    participantId: participant.id.slice(0, 128),
+    name: (participant.name || '').slice(0, 120),
+    ...(participant.teamName ? { teamName: participant.teamName.slice(0, 120) } : {}),
+    username: (participant.username || '').slice(0, 50),
+    ...(participant.teammateUsername ? { teammateUsername: participant.teammateUsername.slice(0, 50) } : {}),
+    ...(Array.isArray(participant.rosterMembers) ? { rosterMembers: participant.rosterMembers.slice(0, 6) } : {}),
+    ...(Array.isArray(participant.checkedInHandles) ? { checkedInHandles: participant.checkedInHandles.slice(0, 6) } : {}),
+    groupName: (participant.groupName || 'Group A').slice(0, 60),
+    seed: Math.max(1, Math.min(128, Number(participant.seed) || 1)),
+    ...(participant.gameId ? { gameId: participant.gameId.slice(0, 50) } : {}),
+    isTeam: Boolean(participant.isTeam),
+  };
+  if (includePaymentMeta) {
+    if (participant.feeStatus) base.feeStatus = participant.feeStatus;
+    if (participant.paymentMethod) base.paymentMethod = participant.paymentMethod;
+    if (participant.paymentRef) base.paymentRef = participant.paymentRef.slice(0, 80);
+    if (participant.feeConfirmedAt) base.feeConfirmedAt = participant.feeConfirmedAt.slice(0, 60);
+    if (participant.feeVerificationState) base.feeVerificationState = participant.feeVerificationState;
+    if (participant.feeVerificationNote) base.feeVerificationNote = participant.feeVerificationNote.slice(0, 240);
+    if (participant.feeRejectionReason) base.feeRejectionReason = participant.feeRejectionReason.slice(0, 200);
+    if (participant.paymentProofSubmittedAt) base.paymentProofSubmittedAt = participant.paymentProofSubmittedAt.slice(0, 60);
+  }
+  return base;
+}
+
 export async function syncRegistrationToFirestore(
   tournamentId: string,
   participant: BracketParticipant,
@@ -742,222 +587,133 @@ export async function syncRegistrationToFirestore(
 ): Promise<void> {
   const user = auth.currentUser;
   if (!user || !user.emailVerified || !isValidFirebaseDocId(tournamentId)) return;
+  const regId = sanitizeId(participant.id);
+  if (!isValidFirebaseDocId(regId)) return;
 
-  const regId = sanitizeDocId(`reg_${user.uid}`, 'reg');
-  const regPath = `tournaments/${tournamentId}/registrations/${regId}`;
-
-  const cleanRoster = Array.isArray(participant.rosterMembers)
-    ? participant.rosterMembers.slice(0, 6).map((rm) => ({
-        name: String(rm.name || '').slice(0, 80),
-        ...(rm.username ? { username: String(rm.username).slice(0, 50) } : {}),
-        ...(rm.role ? { role: String(rm.role).slice(0, 40) } : {}),
-      }))
-    : [];
-
+  const isAdmin = await isCurrentUserFirestoreAdmin();
+  const regRef = doc(db, 'tournaments', tournamentId, 'registrations', regId);
   try {
-    const ref = doc(db, 'tournaments', tournamentId, 'registrations', regId);
-    const snap = await getDoc(ref);
-    if (!snap.exists()) {
-      await setDoc(ref, {
-        id: regId,
-        tournamentId,
-        registeredByUid: user.uid,
-        participantId: String(participant.id).slice(0, 128),
-        name: String(participant.name || participant.teamName || participant.username).slice(0, 120),
-        ...(participant.teamName ? { teamName: String(participant.teamName).slice(0, 120) } : {}),
-        username: String(participant.username).slice(0, 50),
-        ...(participant.teammateUsername
-          ? { teammateUsername: String(participant.teammateUsername).slice(0, 50) }
-          : {}),
-        ...(cleanRoster.length > 0 ? { rosterMembers: cleanRoster } : {}),
-        ...(Array.isArray(participant.checkedInHandles) && participant.checkedInHandles.length > 0
-          ? {
-              checkedInHandles: participant.checkedInHandles
-                .slice(0, 6)
-                .map((h) => String(h || '').trim().replace(/^@+/, '').slice(0, 50))
-                .filter(Boolean),
-            }
-          : {}),
-        groupName: String(participant.groupName || 'المجموعة أ').slice(0, 60),
-        seed: Math.max(1, Number(participant.seed) || 1),
-        gameId: String(participant.gameId || '').slice(0, 50),
-        isTeam: Boolean(participant.isTeam),
-        ...(typeof assignedSeatIndex === 'number' && assignedSeatIndex >= 0 && assignedSeatIndex <= 3
-          ? { assignedSeatIndex }
-          : {}),
-        ...(participant.feeStatus ? { feeStatus: participant.feeStatus } : {}),
-        ...(participant.paymentMethod ? { paymentMethod: participant.paymentMethod } : {}),
-        ...(participant.paymentRef
-          ? { paymentRef: String(participant.paymentRef).slice(0, 80) }
-          : {}),
-        ...(participant.feeConfirmedAt
-          ? { feeConfirmedAt: String(participant.feeConfirmedAt).slice(0, 60) }
-          : {}),
-        ...(participant.feeVerificationState
-          ? { feeVerificationState: participant.feeVerificationState }
-          : {}),
-        ...(participant.feeVerificationNote
-          ? { feeVerificationNote: String(participant.feeVerificationNote).slice(0, 240) }
-          : {}),
-        ...(participant.feeRejectionReason
-          ? { feeRejectionReason: String(participant.feeRejectionReason).slice(0, 200) }
-          : {}),
-        ...(participant.paymentProofSubmittedAt
-          ? { paymentProofSubmittedAt: String(participant.paymentProofSubmittedAt).slice(0, 60) }
-          : {}),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
+    const existing = await getDoc(regRef);
+    const base = sanitizeParticipantForCloud(participant, isAdmin);
+    await setDoc(regRef, {
+      id: regId,
+      tournamentId,
+      registeredByUid: existing.exists() && typeof existing.data().registeredByUid === 'string'
+        ? existing.data().registeredByUid
+        : user.uid,
+      ...base,
+      ...(typeof assignedSeatIndex === 'number' ? { assignedSeatIndex } : {}),
+      createdAt: existing.exists() && existing.data().createdAt ? existing.data().createdAt : serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, regPath);
+    handleFirestoreError(err, OperationType.WRITE, `tournaments/${tournamentId}/registrations/${regId}`);
   }
 }
 
 export async function syncSubmissionCreateToFirestore(submission: ResultSubmission): Promise<void> {
   const user = auth.currentUser;
   if (!user || !user.emailVerified) return;
-  if (!isValidFirebaseDocId(submission.id) || !isValidFirebaseDocId(submission.tournamentId)) return;
-
-  const rawUrl = String(submission.screenshotUrl || '/assets/aistudio/FC27-ut-guide_09aef642.jpg');
-  const safeScreenshotUrl =
-    rawUrl.length <= 240000 ? rawUrl : '/assets/aistudio/FC27-ut-guide_09aef642.jpg';
-
-  const docPath = `submissions/${submission.id}`;
+  const id = sanitizeId(submission.id);
+  const tid = sanitizeId(submission.tournamentId);
+  if (!isValidFirebaseDocId(id) || !isValidFirebaseDocId(tid)) return;
   try {
-    const ref = doc(db, 'submissions', submission.id);
-    const snap = await getDoc(ref);
-    if (!snap.exists()) {
-      await setDoc(ref, {
-        id: submission.id,
-        tournamentId: submission.tournamentId,
-        tournamentTitle: String(submission.tournamentTitle || '').slice(0, 160),
-        matchId: String(submission.matchId || '').slice(0, 128),
-        matchLabel: String(submission.matchLabel || '').slice(0, 240),
-        submittedBy: String(submission.submittedBy || 'Player').slice(0, 80),
-        submittedByUid: user.uid,
-        claimedWinnerId: String(submission.claimedWinnerId || '').slice(0, 128),
-        claimedWinnerName: String(submission.claimedWinnerName || '').slice(0, 120),
-        scoreA: Number(submission.scoreA) || 0,
-        scoreB: Number(submission.scoreB) || 0,
-        screenshotUrl: safeScreenshotUrl,
-        note: String(submission.note || '').slice(0, 400),
-        status: submission.status || 'pending',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
+    await setDoc(doc(db, 'submissions', id), {
+      id,
+      tournamentId: tid,
+      ...(submission.tournamentTitle ? { tournamentTitle: submission.tournamentTitle.slice(0, 160) } : {}),
+      matchId: submission.matchId.slice(0, 128),
+      ...(submission.matchLabel ? { matchLabel: submission.matchLabel.slice(0, 240) } : {}),
+      submittedBy: (submission.submittedBy || '').slice(0, 80),
+      submittedByUid: user.uid,
+      claimedWinnerId: submission.claimedWinnerId.slice(0, 128),
+      claimedWinnerName: submission.claimedWinnerName.slice(0, 120),
+      scoreA: Number(submission.scoreA) || 0,
+      scoreB: Number(submission.scoreB) || 0,
+      screenshotUrl: (submission.screenshotUrl || '').slice(0, 250000),
+      ...(submission.note ? { note: submission.note.slice(0, 400) } : {}),
+      status: 'pending',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
   } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, docPath);
+    handleFirestoreError(err, OperationType.CREATE, `submissions/${id}`);
   }
 }
 
 export async function syncSubmissionStatusToFirestore(
   submissionId: string,
-  status: 'approved' | 'rejected'
+  status: ResultSubmission['status']
 ): Promise<void> {
   if (!(await isCurrentUserFirestoreAdmin())) return;
-  if (!isValidFirebaseDocId(submissionId)) return;
-
-  const docPath = `submissions/${submissionId}`;
+  const id = sanitizeId(submissionId);
+  if (!isValidFirebaseDocId(id)) return;
   try {
-    const ref = doc(db, 'submissions', submissionId);
-    const snap = await getDoc(ref);
-    if (snap.exists()) {
-      await updateDoc(ref, {
-        status,
-        updatedAt: serverTimestamp(),
-      });
-    }
+    await updateDoc(doc(db, 'submissions', id), {
+      status,
+      updatedAt: serverTimestamp(),
+    });
   } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, docPath);
+    handleFirestoreError(err, OperationType.UPDATE, `submissions/${id}`);
   }
 }
 
 export async function syncAdminEmailToFirestore(email: string): Promise<void> {
   const user = auth.currentUser;
-  const cleanEmail = normalizeEmail(email).slice(0, 120);
-  if (!user || !isValidEmailAddress(cleanEmail) || !(await isCurrentUserFirestoreAdmin())) return;
-  const emailKey = buildAdminEmailKey(cleanEmail);
-  if (!isValidFirebaseDocId(emailKey)) return;
-
-  const docPath = `adminEmails/${emailKey}`;
+  if (!user || !(await isCurrentUserFirestoreAdmin())) return;
+  const cleanEmail = email.trim().toLowerCase();
+  const key = buildAdminEmailKey(cleanEmail);
+  if (!isValidFirebaseDocId(key)) return;
   try {
-    const ref = doc(db, 'adminEmails', emailKey);
-    const snap = await getDoc(ref);
-    if (!snap.exists()) {
-      await setDoc(ref, {
-        emailKey,
-        email: cleanEmail,
-        addedByUid: user.uid,
-        addedByEmail: normalizeEmail(user.email || '').slice(0, 120),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await updateDoc(ref, {
-        addedByUid: user.uid,
-        addedByEmail: normalizeEmail(user.email || '').slice(0, 120),
-        updatedAt: serverTimestamp(),
-      });
-    }
+    await setDoc(doc(db, 'adminEmails', key), {
+      emailKey: key,
+      email: cleanEmail,
+      addedByUid: user.uid,
+      ...(user.email ? { addedByEmail: user.email } : {}),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, docPath);
+    handleFirestoreError(err, OperationType.WRITE, `adminEmails/${key}`);
   }
 }
 
 export async function removeAdminEmailFromFirestore(email: string): Promise<void> {
-  const cleanEmail = normalizeEmail(email);
-  if (!cleanEmail || BOOTSTRAPPED_ADMIN_EMAILS.has(cleanEmail)) return;
+  const cleanEmail = email.trim().toLowerCase();
+  if (BOOTSTRAPPED_ADMIN_EMAILS.has(cleanEmail)) return;
   if (!(await isCurrentUserFirestoreAdmin())) return;
-  const emailKey = buildAdminEmailKey(cleanEmail);
-  if (!isValidFirebaseDocId(emailKey)) return;
-
-  const docPath = `adminEmails/${emailKey}`;
+  const key = buildAdminEmailKey(cleanEmail);
+  if (!isValidFirebaseDocId(key)) return;
   try {
-    await deleteDoc(doc(db, 'adminEmails', emailKey));
+    await deleteDoc(doc(db, 'adminEmails', key));
   } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, docPath);
+    handleFirestoreError(err, OperationType.DELETE, `adminEmails/${key}`);
   }
 }
 
 export async function syncAdminHandlesToFirestore(handles: string[]): Promise<void> {
   const user = auth.currentUser;
   if (!user || !(await isCurrentUserFirestoreAdmin())) return;
-
-  const cleanHandles = Array.from(
-    new Set([
-      ...BOOTSTRAPPED_ADMIN_EMAILS,
-      ...handles
-        .map((h) => normalizeEmail(h).slice(0, 120))
-        .filter((h) => isValidEmailAddress(h)),
-    ])
-  ).slice(0, 50);
-
-  const docPath = 'platformConfig/admins';
   try {
-    await setDoc(doc(db, 'platformConfig', 'admins'), {
-      id: 'admins',
-      handles: cleanHandles,
+    await setDoc(doc(db, 'platformConfig', 'adminHandles'), {
+      id: 'adminHandles',
+      handles: handles.slice(0, 50).map((h) => String(h).trim().slice(0, 120)),
       updatedByUid: user.uid,
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, docPath);
+    handleFirestoreError(err, OperationType.WRITE, 'platformConfig/adminHandles');
   }
 }
 
 export async function loadAllPlayerProfilesFromFirestore(): Promise<AdminPlayerSummary[]> {
   if (!(await isCurrentUserFirestoreAdmin())) return [];
-  const docPath = 'users';
   try {
-    const snap = await getDocs(collection(db, docPath));
-    const list: AdminPlayerSummary[] = [];
-    for (const d of snap.docs) {
+    const snap = await getDocs(query(collection(db, 'users'), limit(200)));
+    return snap.docs.map((d) => {
       const data = d.data() as Record<string, unknown>;
-      const uid = String(data.uid || d.id);
-      list.push({
-        id: uid,
+      return {
+        id: String(data.uid || d.id),
         displayName: String(data.displayName || ''),
         handle: String(data.handle || ''),
         playerCode: String(data.playerCode || ''),
@@ -965,22 +721,16 @@ export async function loadAllPlayerProfilesFromFirestore(): Promise<AdminPlayerS
         whatsappNumber: String(data.whatsappNumber || ''),
         city: String(data.city || ''),
         onboardingCompleted: Boolean(data.onboardingCompleted),
-        updatedAt: data.updatedAt ? toIsoString(data.updatedAt) : undefined,
-      });
-    }
-    return list;
-  } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, docPath);
+        tournamentsCount: Array.isArray(data.registeredTournamentIds)
+          ? data.registeredTournamentIds.length
+          : 0,
+      };
+    });
+  } catch {
     return [];
   }
 }
 
-let pendingPublicPlatformLoad: Promise<{
-  games: GameInfo[];
-  tournaments: Tournament[];
-  registrationsByTournament: Record<string, CloudRegistrationRecord[]>;
-  liveFeed: LiveFeedItem[];
-}> | null = null;
 let lastPublicPlatformLoadAt = 0;
 let lastPublicPlatformResult: {
   games: GameInfo[];
@@ -988,6 +738,12 @@ let lastPublicPlatformResult: {
   registrationsByTournament: Record<string, CloudRegistrationRecord[]>;
   liveFeed: LiveFeedItem[];
 } | null = null;
+let pendingPublicPlatformLoad: Promise<{
+  games: GameInfo[];
+  tournaments: Tournament[];
+  registrationsByTournament: Record<string, CloudRegistrationRecord[]>;
+  liveFeed: LiveFeedItem[];
+}> | null = null;
 
 export async function loadPublicPlatformFromFirestore(): Promise<{
   games: GameInfo[];
@@ -1008,205 +764,84 @@ export async function loadPublicPlatformFromFirestore(): Promise<{
     const registrationsByTournament: Record<string, CloudRegistrationRecord[]> = {};
     const liveFeed: LiveFeedItem[] = [];
 
-  try {
-    const [gamesSnap, tournamentsSnap, feedSnap] = await Promise.all([
-      getDocs(collection(db, 'games')),
-      getDocs(collection(db, 'tournaments')),
-      getDocs(collection(db, 'liveFeed')),
-    ]);
-
-    const crashDefaultGame: GameInfo = {
-      slug: 'ctr',
-      nameAr: 'كراش تيم ريسينج (CTR)',
-      nameEn: 'Crash Team Racing Nitro-Fueled',
-      modeLabel: 'سباقات 1v1 و 2v2',
-      scoringSystem: 'خروج المغلوب / نقاط السباق',
-      teamSize: 1,
-      imageUrl: '/assets/aistudio/54604e9a2dfd69c7cacef0faf07b2189b9f31c746655590e011a533eb7f79b8d_090c4a40.jpeg',
-      activePlayersCount: 1640,
-      summary: 'سباقات وتحديات Crash Team Racing Nitro-Fueled الفردية 1v1 والثنائية 2v2 على الحلبات الكلاسيكية.',
-      rulesHighlights: [],
-    };
-
-    for (const d of gamesSnap.docs) {
-      const data = d.data() as Record<string, unknown>;
-      const rawSlug = String(data.slug || d.id);
-      if (rawSlug === 'pool8') continue;
-      if (rawSlug === 'ctr' || rawSlug === 'fc27' || rawSlug === 'custom') {
-        games.push({
-          slug: rawSlug,
-          nameAr: String(data.nameAr || ''),
-          nameEn: String(data.nameEn || ''),
-          modeLabel: String(data.modeLabel || ''),
-          scoringSystem: String(data.scoringSystem || ''),
-          teamSize: Number(data.teamSize) || 1,
-          imageUrl: String(data.imageUrl || ''),
-          activePlayersCount: Number(data.activePlayersCount) || 0,
-          summary: String(data.summary || ''),
-          rulesHighlights: Array.isArray(data.rulesHighlights)
-            ? data.rulesHighlights.map((r) => String(r))
-            : [],
-          updatedAtMs: Number(data.updatedAtMs) || 0,
-        });
+    try {
+      const gamesSnap = await getDocs(query(collection(db, 'games'), limit(20)));
+      for (const d of gamesSnap.docs) {
+        const g = d.data() as unknown as GameInfo;
+        if ((g.slug as string) !== 'pool8') games.push(g);
       }
-    }
-    if (games.length > 0 && !games.some((g) => g.slug === 'ctr')) {
-      games.unshift(crashDefaultGame);
-    }
-
-    for (const d of tournamentsSnap.docs) {
-      const data = d.data() as Record<string, unknown>;
-      const id = String(data.id || d.id);
-      tournaments.push({
-        id,
-        title: String(data.title || ''),
-        gameSlug:
-          data.gameSlug === 'ctr' || data.gameSlug === 'fc27'
-            ? data.gameSlug
-            : 'custom',
-        customGameName: data.customGameName ? String(data.customGameName) : undefined,
-        modeTag:
-          data.modeTag === '2v2' || data.modeTag === '4v4' ? data.modeTag : '1v1',
-        formatLabel: String(data.formatLabel || ''),
-        venueName: String(data.venueName || ''),
-        prizePool: String(data.prizePool || ''),
-        entryFee: data.entryFee ? String(data.entryFee) : undefined,
-        feePaymentNote: data.feePaymentNote ? String(data.feePaymentNote) : undefined,
-        maxSlots: (Number(data.maxSlots) || 32) as Tournament['maxSlots'],
-        registeredCount: Number(data.registeredCount) || 0,
-        registrationOpen: Boolean(data.registrationOpen),
-        resultsEntryOpen: Boolean(data.resultsEntryOpen),
-        lastAiMatchupSummary: data.lastAiMatchupSummary
-          ? String(data.lastAiMatchupSummary)
-          : undefined,
-        status:
-          data.status === 'ongoing' || data.status === 'completed' ? data.status : 'open',
-        isFeatured: Boolean(data.isFeatured),
-        entryType: data.entryType === 'team' ? 'team' : 'solo',
-        rules: Array.isArray(data.rules) ? data.rules.map((r) => String(r)) : [],
-        winnerName: data.winnerName ? String(data.winnerName) : null,
-        rounds: Array.isArray(data.rounds) ? (data.rounds as BracketRound[]) : [],
-        updatedAtMs: Number(data.updatedAtMs) || 0,
-      });
+    } catch {
+      // non-fatal
     }
 
-    const canListAllRegs = await isCurrentUserFirestoreAdmin().catch(() => false);
+    try {
+      const tSnap = await getDocs(query(collection(db, 'tournaments'), limit(50)));
+      for (const d of tSnap.docs) {
+        tournaments.push({ id: d.id, ...(d.data() as Record<string, unknown>) } as unknown as Tournament);
+      }
+    } catch {
+      // non-fatal
+    }
+
     const currentUid = auth.currentUser?.uid || '';
-    await Promise.all(
-      tournaments.map(async (t) => {
-        if (!canListAllRegs && !currentUid) return;
+    if (currentUid) {
+      const isAdmin = await isCurrentUserFirestoreAdmin();
+      for (const t of tournaments) {
         try {
-          const regSnap = canListAllRegs
-            ? await getDocs(collection(db, 'tournaments', t.id, 'registrations'))
-            : await getDocs(
-                query(
-                  collection(db, 'tournaments', t.id, 'registrations'),
-                  where('registeredByUid', '==', currentUid)
-                )
+          const regQ = isAdmin
+            ? query(collection(db, 'tournaments', t.id, 'registrations'), limit(100))
+            : query(
+                collection(db, 'tournaments', t.id, 'registrations'),
+                where('registeredByUid', '==', currentUid),
+                limit(50)
               );
-          const list: CloudRegistrationRecord[] = [];
-          for (const rd of regSnap.docs) {
-            const data = rd.data() as Record<string, unknown>;
-            list.push({
-              id: String(data.id || rd.id),
+          const regSnap = await getDocs(regQ);
+          registrationsByTournament[t.id] = regSnap.docs.map((rd) => {
+            const r = rd.data() as Record<string, unknown>;
+            return {
+              id: String(r.id || rd.id),
               tournamentId: t.id,
-              registeredByUid: String(data.registeredByUid || ''),
-              assignedSeatIndex:
-                typeof data.assignedSeatIndex === 'number' ? data.assignedSeatIndex : undefined,
+              registeredByUid: String(r.registeredByUid || ''),
+              assignedSeatIndex: typeof r.assignedSeatIndex === 'number' ? r.assignedSeatIndex : undefined,
               participant: {
-                id: String(data.participantId || rd.id),
-                name: String(data.name || ''),
-                teamName: data.teamName ? String(data.teamName) : undefined,
-                username: String(data.username || ''),
-                teammateUsername: data.teammateUsername
-                  ? String(data.teammateUsername)
-                  : undefined,
-                rosterMembers: Array.isArray(data.rosterMembers)
-                  ? (data.rosterMembers as BracketParticipant['rosterMembers'])
-                  : undefined,
-                checkedInHandles: Array.isArray(data.checkedInHandles)
-                  ? data.checkedInHandles.map((h) => String(h))
-                  : undefined,
-                registeredByUid: String(data.registeredByUid || ''),
-                groupName: String(data.groupName || 'المجموعة أ'),
-                seed: Number(data.seed) || 1,
-                gameId: String(data.gameId || ''),
-                isTeam: Boolean(data.isTeam),
-                feeStatus:
-                  data.feeStatus === 'paid' ||
-                  data.feeStatus === 'pending' ||
-                  data.feeStatus === 'waived'
-                    ? data.feeStatus
-                    : undefined,
-                paymentMethod:
-                  data.paymentMethod === 'cash' ||
-                  data.paymentMethod === 'instapay' ||
-                  data.paymentMethod === 'vodafone_cash' ||
-                  data.paymentMethod === 'fawaterak' ||
-                  data.paymentMethod === 'sha7nawy' ||
-                  data.paymentMethod === 'free'
-                    ? data.paymentMethod
-                    : undefined,
-                paymentRef: data.paymentRef ? String(data.paymentRef) : undefined,
-                feeConfirmedAt: data.feeConfirmedAt ? String(data.feeConfirmedAt) : undefined,
-                feeVerificationState:
-                  data.feeVerificationState === 'unverified' ||
-                  data.feeVerificationState === 'under_review' ||
-                  data.feeVerificationState === 'auto_verified' ||
-                  data.feeVerificationState === 'admin_verified' ||
-                  data.feeVerificationState === 'rejected'
-                    ? (data.feeVerificationState as FeeVerificationState)
-                    : undefined,
-                feeVerificationNote: data.feeVerificationNote
-                  ? String(data.feeVerificationNote)
-                  : undefined,
-                feeRejectionReason: data.feeRejectionReason
-                  ? String(data.feeRejectionReason)
-                  : undefined,
-                paymentProofSubmittedAt: data.paymentProofSubmittedAt
-                  ? String(data.paymentProofSubmittedAt)
-                  : undefined,
-              },
-            });
-          }
-          if (list.length > 0) {
-            registrationsByTournament[t.id] = list;
-          }
+                id: String(r.participantId || rd.id),
+                name: String(r.name || ''),
+                ...(typeof r.teamName === 'string' ? { teamName: r.teamName } : {}),
+                username: String(r.username || ''),
+                ...(typeof r.teammateUsername === 'string' ? { teammateUsername: r.teammateUsername } : {}),
+                ...(Array.isArray(r.rosterMembers) ? { rosterMembers: r.rosterMembers } : {}),
+                ...(Array.isArray(r.checkedInHandles) ? { checkedInHandles: r.checkedInHandles } : {}),
+                groupName: String(r.groupName || 'Group A'),
+                seed: Number(r.seed) || 1,
+                isTeam: Boolean(r.isTeam),
+                ...(typeof r.feeStatus === 'string' ? { feeStatus: r.feeStatus as FeeStatus } : {}),
+                ...(typeof r.paymentMethod === 'string' ? { paymentMethod: r.paymentMethod as PaymentMethod } : {}),
+                ...(typeof r.paymentRef === 'string' ? { paymentRef: r.paymentRef } : {}),
+                ...(typeof r.feeVerificationState === 'string' ? { feeVerificationState: r.feeVerificationState as FeeVerificationState } : {}),
+                ...(typeof r.feeVerificationNote === 'string' ? { feeVerificationNote: r.feeVerificationNote } : {}),
+              } as BracketParticipant,
+            };
+          });
         } catch {
-          // ignore per-tournament registration read failures
+          // non-fatal
         }
-      })
-    );
-
-    for (const d of feedSnap.docs) {
-      const data = d.data() as Record<string, unknown>;
-      const item: LiveFeedItem = {
-        id: String(data.id || d.id),
-        tournamentId: String(data.tournamentId || ''),
-        tournamentTitle: String(data.tournamentTitle || ''),
-        gameName: String(data.gameName || ''),
-        roundName: String(data.roundName || ''),
-        matchNumber: Number(data.matchNumber) || 1,
-        groupName: String(data.groupName || ''),
-        participantAName: String(data.participantAName || ''),
-        participantBName: String(data.participantBName || ''),
-        scoreA: Number(data.scoreA) || 0,
-        scoreB: Number(data.scoreB) || 0,
-        winnerName: String(data.winnerName || ''),
-        approvedAt: String(data.approvedAt || ''),
-      };
-      if (!isDummyLiveFeedItem(item, tournaments)) {
-        liveFeed.push(item);
       }
     }
-  } catch {
-    // non-fatal offline / public read fallback
-  }
 
-    const res = { games, tournaments, registrationsByTournament, liveFeed };
-    lastPublicPlatformResult = res;
+    try {
+      const feedSnap = await getDocs(query(collection(db, 'liveFeed'), limit(50)));
+      const rawFeed = feedSnap.docs.map(
+        (d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }) as unknown as LiveFeedItem
+      );
+      liveFeed.push(...filterOutDummyLiveFeed(rawFeed, tournaments));
+    } catch {
+      // non-fatal
+    }
+
+    const result = { games, tournaments, registrationsByTournament, liveFeed };
+    lastPublicPlatformResult = result;
     lastPublicPlatformLoadAt = Date.now();
-    return res;
+    return result;
   })();
 
   try {
@@ -1233,109 +868,53 @@ export async function loadAdminCloudExtras(): Promise<{
   submissions: ResultSubmission[];
   paymentProofs: CloudPaymentProofRecord[];
 }> {
-  const user = auth.currentUser;
-  if (!user || !user.emailVerified) {
+  if (!(await isCurrentUserFirestoreAdmin())) {
     return { adminHandles: [], submissions: [], paymentProofs: [] };
   }
 
   let adminHandles: string[] = [];
   const submissions: ResultSubmission[] = [];
   const paymentProofs: CloudPaymentProofRecord[] = [];
-  const isAdmin = await isCurrentUserFirestoreAdmin();
 
-  if (isAdmin) {
-    const adminSet = new Set<string>(BOOTSTRAPPED_ADMIN_EMAILS);
-    try {
-      const cfgSnap = await getDoc(doc(db, 'platformConfig', 'admins'));
-      if (cfgSnap.exists()) {
-        const d = cfgSnap.data() as { handles?: unknown };
-        if (Array.isArray(d.handles)) {
-          for (const h of d.handles) {
-            const clean = normalizeEmail(String(h || ''));
-            if (isValidEmailAddress(clean)) adminSet.add(clean);
-          }
-        }
+  try {
+    const cfgSnap = await getDoc(doc(db, 'platformConfig', 'adminHandles'));
+    if (cfgSnap.exists()) {
+      const data = cfgSnap.data() as { handles?: unknown };
+      if (Array.isArray(data.handles)) {
+        adminHandles = data.handles.map((h) => String(h)).filter(Boolean);
       }
-    } catch {
-      // ignore
     }
-    try {
-      const emailSnap = await getDocs(collection(db, 'adminEmails'));
-      for (const d of emailSnap.docs) {
-        const clean = normalizeEmail(String(d.data()?.email || ''));
-        if (isValidEmailAddress(clean)) adminSet.add(clean);
-      }
-    } catch {
-      // ignore
-    }
-    adminHandles = Array.from(adminSet);
+  } catch {
+    // non-fatal
   }
 
   try {
-    const subSnap = isAdmin
-      ? await getDocs(collection(db, 'submissions'))
-      : await getDocs(query(collection(db, 'submissions'), where('submittedByUid', '==', user.uid)));
-
+    const subSnap = await getDocs(query(collection(db, 'submissions'), limit(100)));
     for (const d of subSnap.docs) {
-      const data = d.data() as Record<string, unknown>;
-      submissions.push({
-        id: String(data.id || d.id),
-        tournamentId: String(data.tournamentId || ''),
-        tournamentTitle: String(data.tournamentTitle || ''),
-        matchId: String(data.matchId || ''),
-        matchLabel: String(data.matchLabel || ''),
-        submittedBy: String(data.submittedBy || ''),
-        claimedWinnerId: String(data.claimedWinnerId || ''),
-        claimedWinnerName: String(data.claimedWinnerName || ''),
-        scoreA: Number(data.scoreA) || 0,
-        scoreB: Number(data.scoreB) || 0,
-        screenshotUrl: String(data.screenshotUrl || ''),
-        note: String(data.note || ''),
-        status:
-          data.status === 'approved' || data.status === 'rejected' ? data.status : 'pending',
-      });
+      submissions.push({ id: d.id, ...(d.data() as Record<string, unknown>) } as unknown as ResultSubmission);
     }
   } catch {
-    // ignore
+    // non-fatal
   }
 
   try {
-    const proofSnap = isAdmin
-      ? await getDocs(collection(db, 'paymentProofs'))
-      : await getDocs(
-          query(collection(db, 'paymentProofs'), where('submittedByUid', '==', user.uid))
-        );
+    const proofSnap = await getDocs(query(collection(db, 'paymentProofs'), limit(100)));
     for (const d of proofSnap.docs) {
-      const data = d.data() as Record<string, unknown>;
+      const p = d.data() as Record<string, unknown>;
       paymentProofs.push({
-        id: String(data.id || d.id),
-        tournamentId: String(data.tournamentId || ''),
-        participantId: String(data.participantId || ''),
-        submittedByUid: String(data.submittedByUid || ''),
-        paymentMethod:
-          data.paymentMethod === 'cash' ||
-          data.paymentMethod === 'instapay' ||
-          data.paymentMethod === 'vodafone_cash' ||
-          data.paymentMethod === 'fawaterak' ||
-          data.paymentMethod === 'sha7nawy' ||
-          data.paymentMethod === 'free'
-            ? data.paymentMethod
-            : undefined,
-        paymentRef: data.paymentRef ? String(data.paymentRef) : undefined,
-        receiptImageUrl: data.receiptImageUrl ? String(data.receiptImageUrl) : undefined,
-        verificationState:
-          data.verificationState === 'unverified' ||
-          data.verificationState === 'under_review' ||
-          data.verificationState === 'auto_verified' ||
-          data.verificationState === 'admin_verified' ||
-          data.verificationState === 'rejected'
-            ? (data.verificationState as FeeVerificationState)
-            : 'under_review',
-        verificationNote: data.verificationNote ? String(data.verificationNote) : undefined,
+        id: String(p.id || d.id),
+        tournamentId: String(p.tournamentId || ''),
+        participantId: String(p.participantId || ''),
+        submittedByUid: String(p.submittedByUid || ''),
+        ...(typeof p.paymentMethod === 'string' ? { paymentMethod: p.paymentMethod as PaymentMethod } : {}),
+        ...(typeof p.paymentRef === 'string' ? { paymentRef: p.paymentRef } : {}),
+        ...(typeof p.receiptImageUrl === 'string' ? { receiptImageUrl: p.receiptImageUrl } : {}),
+        verificationState: (p.verificationState as FeeVerificationState) || 'under_review',
+        ...(typeof p.verificationNote === 'string' ? { verificationNote: p.verificationNote } : {}),
       });
     }
   } catch {
-    // ignore
+    // non-fatal
   }
 
   return { adminHandles, submissions, paymentProofs };
@@ -1343,28 +922,15 @@ export async function loadAdminCloudExtras(): Promise<{
 
 export async function syncAdminSnapshotToFirestore(state: PlatformState): Promise<void> {
   if (!(await isCurrentUserFirestoreAdmin())) return;
-
-  const tasks: Promise<unknown>[] = [];
-
   for (const g of state.games || []) {
-    if ((g.rulesHighlights && g.rulesHighlights.length > 0) || g.updatedAtMs) {
-      tasks.push(syncGameToFirestore(g).catch(() => {}));
-    }
+    await syncGameToFirestore(g).catch(() => {});
   }
-
   for (const t of state.tournaments || []) {
-    tasks.push(syncTournamentToFirestore(t).catch(() => {}));
+    await syncTournamentToFirestore(t).catch(() => {});
   }
-
-  for (const item of filterOutDummyLiveFeed(state.liveFeed || [], state.tournaments || []).slice(0, 30)) {
-    tasks.push(syncLiveFeedItemToFirestore(item).catch(() => {}));
+  if (Array.isArray(state.adminHandles)) {
+    await syncAdminHandlesToFirestore(state.adminHandles).catch(() => {});
   }
-
-  if (Array.isArray(state.adminHandles) && state.adminHandles.length > 0) {
-    tasks.push(syncAdminHandlesToFirestore(state.adminHandles).catch(() => {}));
-  }
-
-  await Promise.all(tasks);
 }
 
 export async function syncRegistrationCheckInToFirestore(
@@ -1372,165 +938,104 @@ export async function syncRegistrationCheckInToFirestore(
   participant: BracketParticipant
 ): Promise<void> {
   if (!(await isCurrentUserFirestoreAdmin())) return;
-  if (!isValidFirebaseDocId(tournamentId)) return;
-
-  const cleanCheckedIn = Array.isArray(participant.checkedInHandles)
-    ? participant.checkedInHandles
-        .slice(0, 6)
-        .map((h) => String(h || '').trim().replace(/^@+/, '').slice(0, 50))
-        .filter(Boolean)
-    : [];
-
-  const regColPath = `tournaments/${tournamentId}/registrations`;
-  const feePatch = {
-    ...(participant.feeStatus ? { feeStatus: participant.feeStatus } : {}),
-    ...(participant.paymentMethod ? { paymentMethod: participant.paymentMethod } : {}),
-    ...(participant.feeConfirmedAt
-      ? { feeConfirmedAt: String(participant.feeConfirmedAt).slice(0, 60) }
-      : {}),
-  };
+  const regId = sanitizeId(participant.id);
+  if (!isValidFirebaseDocId(tournamentId) || !isValidFirebaseDocId(regId)) return;
   try {
-    const regId = participant.registeredByUid
-      ? sanitizeDocId(`reg_${participant.registeredByUid}`, 'reg')
-      : '';
-    if (regId && isValidFirebaseDocId(regId)) {
-      const ref = doc(db, 'tournaments', tournamentId, 'registrations', regId);
-      const snap = await getDoc(ref);
-      if (snap.exists()) {
-        await updateDoc(ref, {
-          checkedInHandles: cleanCheckedIn,
-          ...feePatch,
-          updatedAt: serverTimestamp(),
-        });
-        return;
-      }
-    }
-    const q = query(
-      collection(db, 'tournaments', tournamentId, 'registrations'),
-      where('participantId', '==', participant.id)
-    );
-    const snap = await getDocs(q);
-    for (const d of snap.docs) {
-      await updateDoc(d.ref, {
-        checkedInHandles: cleanCheckedIn,
-        ...feePatch,
-        updatedAt: serverTimestamp(),
-      });
-    }
+    await updateDoc(doc(db, 'tournaments', tournamentId, 'registrations', regId), {
+      checkedInHandles: Array.isArray(participant.checkedInHandles)
+        ? participant.checkedInHandles.slice(0, 6)
+        : [],
+      updatedAt: serverTimestamp(),
+    });
   } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, regColPath);
+    handleFirestoreError(err, OperationType.UPDATE, `tournaments/${tournamentId}/registrations/${regId}`);
   }
 }
 
 export async function syncRegistrationFeeToFirestore(
   tournamentId: string,
-  participant: BracketParticipant
+  participantOrId: BracketParticipant | string,
+  updates?: {
+    feeStatus?: FeeStatus;
+    feeVerificationState?: FeeVerificationState;
+    paymentMethod?: PaymentMethod;
+    paymentRef?: string;
+    feeNote?: string;
+  }
 ): Promise<void> {
   if (!(await isCurrentUserFirestoreAdmin())) return;
-  if (!isValidFirebaseDocId(tournamentId)) return;
-
-  const regColPath = `tournaments/${tournamentId}/registrations`;
-  const feePatch: Record<string, unknown> = {
-    feeStatus: participant.feeStatus || 'pending',
-    ...(participant.paymentMethod ? { paymentMethod: participant.paymentMethod } : {}),
-    paymentRef: participant.paymentRef ? String(participant.paymentRef).slice(0, 80) : null,
-    feeConfirmedAt: participant.feeConfirmedAt
-      ? String(participant.feeConfirmedAt).slice(0, 60)
-      : null,
-    ...(participant.feeVerificationState
-      ? { feeVerificationState: participant.feeVerificationState }
-      : {}),
-    feeVerificationNote: participant.feeVerificationNote
-      ? String(participant.feeVerificationNote).slice(0, 240)
-      : null,
-    feeRejectionReason: participant.feeRejectionReason
-      ? String(participant.feeRejectionReason).slice(0, 200)
-      : null,
-    paymentProofSubmittedAt: participant.paymentProofSubmittedAt
-      ? String(participant.paymentProofSubmittedAt).slice(0, 60)
-      : null,
-    updatedAt: serverTimestamp(),
-  };
-
+  const regId = sanitizeId(typeof participantOrId === 'string' ? participantOrId : participantOrId.id);
+  if (!isValidFirebaseDocId(tournamentId) || !isValidFirebaseDocId(regId)) return;
+  const payload: Record<string, unknown> = { updatedAt: serverTimestamp() };
+  if (typeof participantOrId === 'object') {
+    if (participantOrId.feeStatus) payload.feeStatus = participantOrId.feeStatus;
+    if (participantOrId.feeVerificationState) payload.feeVerificationState = participantOrId.feeVerificationState;
+    if (participantOrId.paymentMethod) payload.paymentMethod = participantOrId.paymentMethod;
+    if (participantOrId.paymentRef) payload.paymentRef = participantOrId.paymentRef.slice(0, 80);
+    if (participantOrId.feeVerificationNote) payload.feeVerificationNote = participantOrId.feeVerificationNote.slice(0, 240);
+    if (participantOrId.feeRejectionReason) payload.feeRejectionReason = participantOrId.feeRejectionReason.slice(0, 200);
+    if (participantOrId.feeConfirmedAt) payload.feeConfirmedAt = participantOrId.feeConfirmedAt.slice(0, 60);
+  } else if (updates) {
+    if (updates.feeStatus) payload.feeStatus = updates.feeStatus;
+    if (updates.feeVerificationState) payload.feeVerificationState = updates.feeVerificationState;
+    if (updates.paymentMethod) payload.paymentMethod = updates.paymentMethod;
+    if (updates.paymentRef) payload.paymentRef = updates.paymentRef.slice(0, 80);
+    if (updates.feeNote) payload.feeVerificationNote = updates.feeNote.slice(0, 240);
+  }
   try {
-    const regId = participant.registeredByUid
-      ? sanitizeDocId(`reg_${participant.registeredByUid}`, 'reg')
-      : '';
-    if (regId && isValidFirebaseDocId(regId)) {
-      const ref = doc(db, 'tournaments', tournamentId, 'registrations', regId);
-      const snap = await getDoc(ref);
-      if (snap.exists()) {
-        await updateDoc(ref, feePatch);
-        return;
-      }
-    }
-    const q = query(
-      collection(db, 'tournaments', tournamentId, 'registrations'),
-      where('participantId', '==', participant.id)
-    );
-    const snap = await getDocs(q);
-    for (const d of snap.docs) {
-      await updateDoc(d.ref, feePatch);
-    }
+    await updateDoc(doc(db, 'tournaments', tournamentId, 'registrations', regId), payload);
   } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, regColPath);
+    handleFirestoreError(err, OperationType.UPDATE, `tournaments/${tournamentId}/registrations/${regId}`);
   }
 }
 
-export async function syncChatMessageCreateToFirestore(
-  msg: FriendChatMessage
-): Promise<void> {
+export async function syncChatMessageCreateToFirestore(msg: FriendChatMessage): Promise<void> {
   const user = auth.currentUser;
-  if (!user || !user.emailVerified || user.uid !== msg.senderUid) return;
-  if (!isValidFirebaseDocId(msg.id) || !isValidFirebaseDocId(msg.senderUid)) return;
-
-  const docPath = `chatMessages/${msg.id}`;
+  if (!user || !user.emailVerified) return;
+  const id = sanitizeId(msg.id);
+  if (!isValidFirebaseDocId(id)) return;
   try {
-    await setDoc(doc(db, 'chatMessages', msg.id), {
-      id: msg.id,
-      ...(msg.clientMsgId ? { clientMsgId: String(msg.clientMsgId).slice(0, 128) } : {}),
-      channelId: String(msg.channelId || 'team-group').slice(0, 260),
+    await setDoc(doc(db, 'chatMessages', id), {
+      id,
+      ...(msg.clientMsgId ? { clientMsgId: msg.clientMsgId.slice(0, 128) } : {}),
+      channelId: (msg.channelId || 'team-group').slice(0, 260),
       senderUid: user.uid,
-      senderHandle: String(msg.senderHandle || 'player').slice(0, 50),
-      senderName: String(msg.senderName || msg.senderHandle || 'Player').slice(0, 80),
-      recipientUid: String(msg.recipientUid || 'team-group').slice(0, 128),
-      recipientHandle: String(msg.recipientHandle || '').slice(0, 50),
-      text: String(msg.text || '').slice(0, 1000),
-      readBy: Array.isArray(msg.readBy) && msg.readBy.length > 0 ? msg.readBy.slice(0, 50) : [user.uid],
+      senderHandle: (msg.senderHandle || '').slice(0, 50),
+      senderName: (msg.senderName || msg.senderHandle || '').slice(0, 80),
+      recipientUid: (msg.recipientUid || 'team-group').slice(0, 128),
+      recipientHandle: (msg.recipientHandle || '').slice(0, 50),
+      text: (msg.text || '').slice(0, 1000),
+      readBy: Array.isArray(msg.readBy) ? msg.readBy.slice(0, 50) : [user.uid],
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, docPath);
+    handleFirestoreError(err, OperationType.CREATE, `chatMessages/${id}`);
   }
 }
 
 export async function markChatMessagesReadInFirestore(
-  messagesToMark: FriendChatMessage[],
-  viewerUid: string
+  messagesOrIds: FriendChatMessage[] | string[],
+  readerUid?: string
 ): Promise<void> {
   const user = auth.currentUser;
-  if (!user || !user.emailVerified || user.uid !== viewerUid || !isValidFirebaseDocId(viewerUid)) {
-    return;
-  }
-  for (const m of messagesToMark) {
-    if (!isValidFirebaseDocId(m.id)) continue;
-    const currentReadBy = Array.isArray(m.readBy) ? m.readBy : [];
-    if (currentReadBy.includes(viewerUid)) continue;
-    const nextReadBy = [...currentReadBy, viewerUid].slice(0, 50);
-    const docPath = `chatMessages/${m.id}`;
-    try {
-      const ref = doc(db, 'chatMessages', m.id);
-      const snap = await getDoc(ref);
-      if (snap.exists()) {
-        await updateDoc(ref, {
-          readBy: nextReadBy,
-          updatedAt: serverTimestamp(),
-        });
-      }
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, docPath);
+  if (!user || !user.emailVerified || !messagesOrIds.length) return;
+  const uid = readerUid || user.uid;
+  try {
+    const batch = writeBatch(db);
+    for (const item of messagesOrIds.slice(0, 50)) {
+      const id = sanitizeId(typeof item === 'string' ? item : item.id);
+      if (!isValidFirebaseDocId(id)) continue;
+      const existingRead = typeof item === 'object' && Array.isArray(item.readBy) ? item.readBy : [];
+      if (existingRead.includes(uid)) continue;
+      batch.update(doc(db, 'chatMessages', id), {
+        readBy: [...existingRead, uid].slice(0, 50),
+        updatedAt: serverTimestamp(),
+      });
     }
+    await batch.commit();
+  } catch {
+    // non-fatal
   }
 }
 
@@ -1542,161 +1047,54 @@ export function subscribeToPublicPlatform(handlers: {
   const unsubs: (() => void)[] = [];
 
   if (handlers.onGames) {
-    const gamesPath = 'games';
     unsubs.push(
       onSnapshot(
-        collection(db, gamesPath),
+        query(collection(db, 'games'), limit(20)),
         (snap) => {
           const games: GameInfo[] = [];
           for (const d of snap.docs) {
-            const data = d.data() as Record<string, unknown>;
-            const rawSlug = String(data.slug || d.id);
-            if (rawSlug === 'pool8') continue;
-            if (rawSlug === 'ctr' || rawSlug === 'fc27' || rawSlug === 'custom') {
-              games.push({
-                slug: rawSlug,
-                nameAr: String(data.nameAr || ''),
-                nameEn: String(data.nameEn || ''),
-                modeLabel: String(data.modeLabel || ''),
-                scoringSystem: String(data.scoringSystem || ''),
-                teamSize: Number(data.teamSize) || 1,
-                imageUrl: String(data.imageUrl || ''),
-                activePlayersCount: Number(data.activePlayersCount) || 0,
-                summary: String(data.summary || ''),
-                rulesHighlights: Array.isArray(data.rulesHighlights)
-                  ? data.rulesHighlights.map((r) => String(r))
-                  : [],
-                updatedAtMs: Number(data.updatedAtMs) || 0,
-              });
-            }
+            const g = d.data() as unknown as GameInfo;
+            if ((g.slug as string) !== 'pool8') games.push(g);
           }
-          if (games.length > 0 && !games.some((g) => g.slug === 'ctr')) {
-            games.unshift({
-              slug: 'ctr',
-              nameAr: 'كراش تيم ريسينج (CTR)',
-              nameEn: 'Crash Team Racing Nitro-Fueled',
-              modeLabel: 'سباقات 1v1 و 2v2',
-              scoringSystem: 'خروج المغلوب / نقاط السباق',
-              teamSize: 1,
-              imageUrl: '/assets/aistudio/54604e9a2dfd69c7cacef0faf07b2189b9f31c746655590e011a533eb7f79b8d_090c4a40.jpeg',
-              activePlayersCount: 1640,
-              summary: 'سباقات وتحديات Crash Team Racing Nitro-Fueled الفردية 1v1 والثنائية 2v2 على الحلبات الكلاسيكية.',
-              rulesHighlights: [],
-            });
-          }
-          if (games.length > 0) handlers.onGames?.(games);
+          handlers.onGames?.(games);
         },
-        (error) => {
-          handleFirestoreError(error, OperationType.LIST, gamesPath);
-        }
+        () => {}
       )
     );
   }
 
   if (handlers.onTournaments) {
-    const tournPath = 'tournaments';
     unsubs.push(
       onSnapshot(
-        collection(db, tournPath),
+        query(collection(db, 'tournaments'), limit(50)),
         (snap) => {
-          const tournaments: Tournament[] = snap.docs.map((d) => {
-            const data = d.data() as Record<string, unknown>;
-            return {
-              id: String(data.id || d.id),
-              title: String(data.title || ''),
-              gameSlug:
-                data.gameSlug === 'ctr' || data.gameSlug === 'fc27'
-                  ? data.gameSlug
-                  : 'custom',
-              customGameName: data.customGameName ? String(data.customGameName) : undefined,
-              modeTag:
-                data.modeTag === '2v2' || data.modeTag === '4v4' ? data.modeTag : '1v1',
-              formatLabel: String(data.formatLabel || ''),
-              venueName: String(data.venueName || ''),
-              prizePool: String(data.prizePool || ''),
-              entryFee: data.entryFee ? String(data.entryFee) : undefined,
-              feePaymentNote: data.feePaymentNote ? String(data.feePaymentNote) : undefined,
-              maxSlots: (Number(data.maxSlots) || 32) as Tournament['maxSlots'],
-              registeredCount: Number(data.registeredCount) || 0,
-              registrationOpen: Boolean(data.registrationOpen),
-              resultsEntryOpen: Boolean(data.resultsEntryOpen),
-              lastAiMatchupSummary: data.lastAiMatchupSummary
-                ? String(data.lastAiMatchupSummary)
-                : undefined,
-              status:
-                data.status === 'ongoing' || data.status === 'completed'
-                  ? data.status
-                  : 'open',
-              isFeatured: Boolean(data.isFeatured),
-              entryType: data.entryType === 'team' ? 'team' : 'solo',
-              rules: Array.isArray(data.rules) ? data.rules.map((r) => String(r)) : [],
-              winnerName: data.winnerName ? String(data.winnerName) : null,
-              rounds: Array.isArray(data.rounds) ? (data.rounds as BracketRound[]) : [],
-              updatedAtMs: Number(data.updatedAtMs) || 0,
-            };
-          });
-          if (tournaments.length > 0) handlers.onTournaments?.(tournaments);
+          const list = snap.docs.map(
+            (d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }) as unknown as Tournament
+          );
+          handlers.onTournaments?.(list);
         },
-        (error) => {
-          handleFirestoreError(error, OperationType.LIST, tournPath);
-        }
+        () => {}
       )
     );
   }
 
   if (handlers.onLiveFeed) {
-    const feedPath = 'liveFeed';
     unsubs.push(
       onSnapshot(
-        collection(db, feedPath),
+        query(collection(db, 'liveFeed'), limit(50)),
         (snap) => {
-          const liveFeed: LiveFeedItem[] = filterOutDummyLiveFeed(
-            snap.docs.map((d) => {
-              const data = d.data() as Record<string, unknown>;
-              return {
-                id: String(data.id || d.id),
-                tournamentId: String(data.tournamentId || ''),
-                tournamentTitle: String(data.tournamentTitle || ''),
-                gameName: String(data.gameName || ''),
-                roundName: String(data.roundName || ''),
-                matchNumber: Number(data.matchNumber) || 1,
-                groupName: String(data.groupName || ''),
-                participantAName: String(data.participantAName || ''),
-                participantBName: String(data.participantBName || ''),
-                scoreA: Number(data.scoreA) || 0,
-                scoreB: Number(data.scoreB) || 0,
-                winnerName: String(data.winnerName || ''),
-                approvedAt: String(data.approvedAt || ''),
-              };
-            })
+          const list = snap.docs.map(
+            (d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }) as unknown as LiveFeedItem
           );
-          handlers.onLiveFeed?.(liveFeed);
+          handlers.onLiveFeed?.(filterOutDummyLiveFeed(list));
         },
-        (error) => {
-          handleFirestoreError(error, OperationType.LIST, feedPath);
-        }
+        () => {}
       )
     );
   }
 
   return () => {
-    for (const u of unsubs) u();
-  };
-}
-
-function mapChatDoc(id: string, d: Record<string, unknown>): FriendChatMessage {
-  return {
-    id: String(d.id || id),
-    clientMsgId: d.clientMsgId ? String(d.clientMsgId) : undefined,
-    channelId: String(d.channelId || 'team-group'),
-    senderUid: String(d.senderUid || ''),
-    senderHandle: String(d.senderHandle || ''),
-    senderName: String(d.senderName || d.senderHandle || 'Player'),
-    recipientUid: String(d.recipientUid || 'team-group'),
-    recipientHandle: String(d.recipientHandle || ''),
-    text: String(d.text || ''),
-    createdAt: toIsoString(d.createdAt),
-    readBy: Array.isArray(d.readBy) ? d.readBy.map((u) => String(u)) : [],
+    unsubs.forEach((fn) => fn());
   };
 }
 
@@ -1716,257 +1114,154 @@ export function subscribeToUserRealtime(
   const unsubs: (() => void)[] = [];
 
   if (handlers.onFriends) {
-    const friendsPath = `users/${uid}/friends`;
     unsubs.push(
       onSnapshot(
-        collection(db, 'users', uid, 'friends'),
+        query(collection(db, 'users', uid, 'friends'), limit(100)),
         (snap) => {
           const list: TeamMember[] = [];
           for (const d of snap.docs) {
-            const data = d.data() as { uid?: string; handle?: string; name?: string; role?: string };
+            const data = d.data() as {
+              uid?: string;
+              handle?: string;
+              name?: string;
+              role?: string;
+              playerCode?: string;
+            };
             if (data.uid && data.handle) {
               list.push({
-                id: `m-${data.uid}`,
+                id: d.id,
                 uid: data.uid,
-                name: data.name || data.handle,
                 handle: data.handle,
-                role: data.role || 'صديق',
+                name: data.name || data.handle,
+                role: data.role || 'عضو',
                 verified: true,
               });
             }
           }
           handlers.onFriends?.(list);
         },
-        (error) => {
-          handleFirestoreError(error, OperationType.LIST, friendsPath);
-        }
-      )
-    );
-  }
-
-  if (handlers.onFriendRequests) {
-    const incomingReqs = new Map<string, FriendRequest>();
-    const outgoingReqs = new Map<string, FriendRequest>();
-    const emitReqs = () => {
-      const merged = new Map<string, FriendRequest>();
-      for (const [k, v] of incomingReqs) merged.set(k, v);
-      for (const [k, v] of outgoingReqs) merged.set(k, v);
-      handlers.onFriendRequests?.(
-        Array.from(merged.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      );
-    };
-    const mapReq = (docId: string, d: Record<string, unknown>): FriendRequest => ({
-      id: String(d.id || docId),
-      fromUid: String(d.fromUid || ''),
-      fromHandle: String(d.fromHandle || ''),
-      fromName: String(d.fromName || d.fromHandle || ''),
-      fromPlayerCode: String(d.fromPlayerCode || 'ARENA-PLAYER'),
-      toUid: String(d.toUid || ''),
-      toHandle: String(d.toHandle || ''),
-      toName: String(d.toName || d.toHandle || ''),
-      toPlayerCode: String(d.toPlayerCode || 'ARENA-PLAYER'),
-      role: d.role ? String(d.role) : 'صديق',
-      status: d.status === 'accepted' || d.status === 'declined' ? d.status : 'pending',
-      createdAt: toIsoString(d.createdAt),
-      respondedAt: d.status !== 'pending' ? toIsoString(d.updatedAt) : undefined,
-    });
-
-    unsubs.push(
-      onSnapshot(
-        query(collection(db, 'friendRequests'), where('toUid', '==', uid)),
-        (snap) => {
-          incomingReqs.clear();
-          for (const d of snap.docs) {
-            const r = mapReq(d.id, d.data() as Record<string, unknown>);
-            incomingReqs.set(r.id, r);
-          }
-          emitReqs();
-        },
-        (error) => {
-          handleFirestoreError(error, OperationType.LIST, 'friendRequests');
-        }
-      )
-    );
-
-    unsubs.push(
-      onSnapshot(
-        query(collection(db, 'friendRequests'), where('fromUid', '==', uid)),
-        (snap) => {
-          outgoingReqs.clear();
-          for (const d of snap.docs) {
-            const r = mapReq(d.id, d.data() as Record<string, unknown>);
-            outgoingReqs.set(r.id, r);
-          }
-          emitReqs();
-        },
-        (error) => {
-          handleFirestoreError(error, OperationType.LIST, 'friendRequests');
-        }
+        () => {}
       )
     );
   }
 
   if (handlers.onChatMessages) {
-    const groupMsgs = new Map<string, FriendChatMessage>();
-    const sentMsgs = new Map<string, FriendChatMessage>();
-    const recvMsgs = new Map<string, FriendChatMessage>();
-    const emitMsgs = () => {
-      const merged = new Map<string, FriendChatMessage>();
-      for (const [k, v] of groupMsgs) merged.set(k, v);
-      for (const [k, v] of sentMsgs) merged.set(k, v);
-      for (const [k, v] of recvMsgs) merged.set(k, v);
-      handlers.onChatMessages?.(
-        Array.from(merged.values())
-          .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-          .slice(-150)
-      );
-    };
-
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'chatMessages'), where('channelId', '==', 'team-group')),
+        query(collection(db, 'chatMessages'), where('channelId', '==', 'team-group'), limit(50)),
         (snap) => {
-          groupMsgs.clear();
-          for (const d of snap.docs) {
-            const msg = mapChatDoc(d.id, d.data() as Record<string, unknown>);
-            groupMsgs.set(msg.id, msg);
-          }
-          emitMsgs();
+          const msgs = snap.docs.map((d) => {
+            const m = d.data() as Record<string, unknown>;
+            return {
+              id: String(m.id || d.id),
+              ...(typeof m.clientMsgId === 'string' ? { clientMsgId: m.clientMsgId } : {}),
+              channelId: String(m.channelId || 'team-group'),
+              senderUid: String(m.senderUid || ''),
+              senderHandle: String(m.senderHandle || ''),
+              senderName: String(m.senderName || ''),
+              recipientUid: String(m.recipientUid || ''),
+              recipientHandle: String(m.recipientHandle || ''),
+              text: String(m.text || ''),
+              readBy: Array.isArray(m.readBy) ? (m.readBy as string[]) : [],
+              createdAt: tsToIso(m.createdAt),
+            } as FriendChatMessage;
+          });
+          handlers.onChatMessages?.(msgs);
         },
-        (error) => {
-          handleFirestoreError(error, OperationType.LIST, 'chatMessages');
-        }
-      )
-    );
-
-    unsubs.push(
-      onSnapshot(
-        query(collection(db, 'chatMessages'), where('senderUid', '==', uid)),
-        (snap) => {
-          sentMsgs.clear();
-          for (const d of snap.docs) {
-            const msg = mapChatDoc(d.id, d.data() as Record<string, unknown>);
-            sentMsgs.set(msg.id, msg);
-          }
-          emitMsgs();
-        },
-        (error) => {
-          handleFirestoreError(error, OperationType.LIST, 'chatMessages');
-        }
-      )
-    );
-
-    unsubs.push(
-      onSnapshot(
-        query(collection(db, 'chatMessages'), where('recipientUid', '==', uid)),
-        (snap) => {
-          recvMsgs.clear();
-          for (const d of snap.docs) {
-            const msg = mapChatDoc(d.id, d.data() as Record<string, unknown>);
-            recvMsgs.set(msg.id, msg);
-          }
-          emitMsgs();
-        },
-        (error) => {
-          handleFirestoreError(error, OperationType.LIST, 'chatMessages');
-        }
+        () => {}
       )
     );
   }
 
   return () => {
-    for (const u of unsubs) u();
+    unsubs.forEach((fn) => fn());
   };
 }
 
 export async function syncPaymentProofToFirestore(
-  tournamentId: string,
-  participant: BracketParticipant
+  tournamentIdOrProof:
+    | string
+    | {
+        tournamentId: string;
+        participantId: string;
+        paymentMethod?: PaymentMethod;
+        paymentRef?: string;
+        receiptImageUrl?: string;
+        verificationState?: FeeVerificationState;
+        verificationNote?: string;
+      },
+  participant?: BracketParticipant
 ): Promise<void> {
   const user = auth.currentUser;
   if (!user || !user.emailVerified) return;
-  if (!isValidFirebaseDocId(tournamentId)) return;
-  const proofId = sanitizeDocId(`proof_${tournamentId}_${participant.id}`, 'proof');
-  if (!isValidFirebaseDocId(proofId)) return;
 
+  const isObj = typeof tournamentIdOrProof === 'object';
+  const tournamentId = sanitizeId(isObj ? tournamentIdOrProof.tournamentId : tournamentIdOrProof);
+  const participantId = sanitizeId(isObj ? tournamentIdOrProof.participantId : participant?.id || '');
+  if (!isValidFirebaseDocId(tournamentId) || !isValidFirebaseDocId(participantId)) return;
+
+  const proofId = sanitizeId(`${tournamentId}_${participantId}`);
   const isAdmin = await isCurrentUserFirestoreAdmin();
-  const safeImageUrl =
-    participant.paymentProofUrl && participant.paymentProofUrl.length <= 240000
-      ? participant.paymentProofUrl
-      : null;
+  const stateVal: FeeVerificationState = isObj
+    ? tournamentIdOrProof.verificationState || 'under_review'
+    : participant?.feeVerificationState || 'under_review';
+  const safeState: FeeVerificationState = isAdmin ? stateVal : 'under_review';
 
-  const state: FeeVerificationState = isAdmin
-    ? participant.feeVerificationState || 'under_review'
-    : 'under_review';
-
-  const docPath = `paymentProofs/${proofId}`;
   try {
     const ref = doc(db, 'paymentProofs', proofId);
-    const snap = await getDoc(ref);
-    if (!snap.exists()) {
-      await setDoc(ref, {
-        id: proofId,
-        tournamentId,
-        participantId: String(participant.id).slice(0, 128),
-        submittedByUid: isAdmin && participant.registeredByUid ? participant.registeredByUid : user.uid,
-        ...(participant.paymentMethod ? { paymentMethod: participant.paymentMethod } : {}),
-        paymentRef: participant.paymentRef ? String(participant.paymentRef).slice(0, 80) : null,
-        receiptImageUrl: safeImageUrl,
-        verificationState: state,
-        verificationNote: participant.feeVerificationNote
-          ? String(participant.feeVerificationNote).slice(0, 240)
-          : null,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await updateDoc(ref, {
-        ...(participant.paymentMethod ? { paymentMethod: participant.paymentMethod } : {}),
-        paymentRef: participant.paymentRef ? String(participant.paymentRef).slice(0, 80) : null,
-        receiptImageUrl: safeImageUrl,
-        verificationState: state,
-        verificationNote: participant.feeVerificationNote
-          ? String(participant.feeVerificationNote).slice(0, 240)
-          : null,
-        updatedAt: serverTimestamp(),
-      });
-    }
+    const existing = await getDoc(ref);
+    await setDoc(ref, {
+      id: proofId,
+      tournamentId,
+      participantId,
+      submittedByUid: existing.exists() && typeof existing.data().submittedByUid === 'string'
+        ? existing.data().submittedByUid
+        : user.uid,
+      ...((isObj ? tournamentIdOrProof.paymentMethod : participant?.paymentMethod)
+        ? { paymentMethod: isObj ? tournamentIdOrProof.paymentMethod : participant?.paymentMethod }
+        : {}),
+      ...((isObj ? tournamentIdOrProof.paymentRef : participant?.paymentRef)
+        ? { paymentRef: String(isObj ? tournamentIdOrProof.paymentRef : participant?.paymentRef).slice(0, 80) }
+        : {}),
+      ...((isObj ? tournamentIdOrProof.receiptImageUrl : participant?.paymentProofUrl)
+        ? { receiptImageUrl: String(isObj ? tournamentIdOrProof.receiptImageUrl : participant?.paymentProofUrl).slice(0, 250000) }
+        : {}),
+      verificationState: safeState,
+      ...((isObj ? tournamentIdOrProof.verificationNote : participant?.feeVerificationNote)
+        ? { verificationNote: String(isObj ? tournamentIdOrProof.verificationNote : participant?.feeVerificationNote).slice(0, 240) }
+        : {}),
+      createdAt: existing.exists() && existing.data().createdAt ? existing.data().createdAt : serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, docPath);
+    handleFirestoreError(err, OperationType.WRITE, `paymentProofs/${proofId}`);
   }
 }
 
 export async function syncOwnerRegistrationProofMetaToFirestore(
   tournamentId: string,
-  participant: BracketParticipant
+  participantId: string,
+  meta: {
+    paymentMethod?: PaymentMethod;
+    paymentRef?: string;
+    verificationNote?: string;
+  }
 ): Promise<void> {
   const user = auth.currentUser;
   if (!user || !user.emailVerified) return;
-  if (!isValidFirebaseDocId(tournamentId)) return;
-  const regId = sanitizeDocId(`reg_${user.uid}`, 'reg');
-  if (!isValidFirebaseDocId(regId)) return;
-
-  const regPath = `tournaments/${tournamentId}/registrations/${regId}`;
+  const regId = sanitizeId(participantId);
+  if (!isValidFirebaseDocId(tournamentId) || !isValidFirebaseDocId(regId)) return;
   try {
-    const ref = doc(db, 'tournaments', tournamentId, 'registrations', regId);
-    const snap = await getDoc(ref);
-    if (!snap.exists()) return;
-    const existingData = snap.data() as Record<string, unknown>;
-    if (existingData.feeStatus === 'paid' || existingData.registeredByUid !== user.uid) return;
-    await updateDoc(ref, {
-      ...(participant.paymentMethod ? { paymentMethod: participant.paymentMethod } : {}),
-      paymentRef: participant.paymentRef ? String(participant.paymentRef).slice(0, 80) : null,
+    await updateDoc(doc(db, 'tournaments', tournamentId, 'registrations', regId), {
+      ...(meta.paymentMethod ? { paymentMethod: meta.paymentMethod } : {}),
+      ...(meta.paymentRef ? { paymentRef: meta.paymentRef.slice(0, 80) } : {}),
+      ...(meta.verificationNote ? { feeVerificationNote: meta.verificationNote.slice(0, 240) } : {}),
       feeVerificationState: 'under_review',
-      feeVerificationNote: participant.feeVerificationNote
-        ? String(participant.feeVerificationNote).slice(0, 240)
-        : null,
-      paymentProofSubmittedAt: participant.paymentProofSubmittedAt
-        ? String(participant.paymentProofSubmittedAt).slice(0, 60)
-        : null,
+      paymentProofSubmittedAt: new Date().toISOString(),
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, regPath);
+    handleFirestoreError(err, OperationType.UPDATE, `tournaments/${tournamentId}/registrations/${regId}`);
   }
 }
 
@@ -1986,21 +1281,20 @@ export async function syncMaintenanceModeToFirestore(
   maintenanceShowPacman = true
 ): Promise<void> {
   const user = auth.currentUser;
-  if (!user || !user.emailVerified || !(await isCurrentUserFirestoreAdmin())) return;
-  const docPath = 'siteSettings/maintenance';
+  if (!user || !(await isCurrentUserFirestoreAdmin())) return;
   try {
     await setDoc(doc(db, 'siteSettings', 'maintenance'), {
       id: 'maintenance',
       maintenanceMode: Boolean(maintenanceMode),
-      maintenanceEndsAtMs: maintenanceMode ? Math.max(0, Number(maintenanceEndsAtMs) || 0) : 0,
-      maintenanceDurationMs: maintenanceMode ? Math.max(0, Number(maintenanceDurationMs) || 0) : 0,
+      maintenanceEndsAtMs: Math.max(0, Number(maintenanceEndsAtMs) || 0),
+      maintenanceDurationMs: Math.max(0, Number(maintenanceDurationMs) || 0),
       maintenanceShowPacman: Boolean(maintenanceShowPacman),
-      updatedAtMs: Number(updatedAtMs) || Date.now(),
+      updatedAtMs: Math.max(0, Number(updatedAtMs) || Date.now()),
       updatedByUid: user.uid,
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, docPath);
+    handleFirestoreError(err, OperationType.WRITE, 'siteSettings/maintenance');
   }
 }
 
@@ -2038,12 +1332,9 @@ export function subscribeMaintenanceModeInFirestore(
           maintenanceShowPacman: d.maintenanceShowPacman !== false,
         });
       },
-      () => {
-        // non-fatal fallback to server WebSocket / polling
-      }
+      () => {}
     );
   } catch {
     return () => {};
   }
 }
-

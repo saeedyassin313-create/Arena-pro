@@ -1,7 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
-import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
 import {
   ArrowUp,
   Check,
@@ -18,6 +16,8 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
+import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
+import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
 import {
   auth,
   clearGmailAccessToken,
@@ -28,7 +28,10 @@ import {
   getGmailSenderEmail,
   signInWithGoogleSmart,
 } from './firebase.ts';
-import { sendEmailViaGmailApi, type EmailDispatchTarget } from './utils/gmailSender.ts';
+import {
+  sendEmailViaGmailApi,
+  type EmailDispatchTarget,
+} from './utils/gmailSender.ts';
 import { authFetch, getFreshIdToken } from './utils/apiAuth.ts';
 import { AdminDashboardView, type AdminSectionTab } from './components/AdminDashboardView.tsx';
 import { ArenaIntroSplash } from './components/ArenaIntroSplash.tsx';
@@ -1296,9 +1299,8 @@ export default function App() {
     state?.profile.handle,
   ]);
 
-  // Listen for Firebase Sign-In (including mobile redirect results) and enforce first-time-only onboarding
+  // Listen for local session sign-in and enforce first-time-only onboarding
   useEffect(() => {
-    void consumeGoogleRedirectResult();
 
     const readCachedUserProfile = (uid: string) => {
       try {
@@ -1332,6 +1334,8 @@ export default function App() {
         // ignore
       }
     };
+
+    void consumeGoogleRedirectResult();
 
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       setFirebaseUser(user);
@@ -1440,72 +1444,35 @@ export default function App() {
         setCheckingAuthProfile(true);
       }
 
+      let cloudSnap: Awaited<ReturnType<typeof getDoc>> | null = null;
       let srvProfileResult: { profile?: PlayerProfile | null } | null = null;
-      let cloudSnapResult: Awaited<ReturnType<typeof getDoc>> | null = null;
 
       try {
-        // Race server profile & Firestore profile with tight independent timeouts so neither stalls login recognition
-        const serverCheckPromise = Promise.race([
-          authFetch(`/api/profile/${encodeURIComponent(user.uid)}`)
-            .then((r) => (r.ok ? (r.json() as Promise<{ profile?: PlayerProfile | null }>) : null))
-            .catch(() => null),
-          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1200)),
+        [cloudSnap, srvProfileResult] = await Promise.race([
+          Promise.all([
+            getDoc(doc(db, 'users', user.uid)).catch(() => null),
+            authFetch(`/api/profile/${encodeURIComponent(user.uid)}`)
+              .then((r) => (r.ok ? (r.json() as Promise<{ profile?: PlayerProfile | null }>) : null))
+              .catch(() => null),
+          ]),
+          new Promise<[null, null]>((resolve) =>
+            window.setTimeout(() => resolve([null, null]), 1500)
+          ),
         ]);
-
-        const firestoreCheckPromise = user.emailVerified
-          ? Promise.race([
-              getDoc(doc(db, 'users', user.uid)).catch((err) => {
-                console.warn('Firestore user profile check warning:', err);
-                return null;
-              }),
-              new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1500)),
-            ])
-          : Promise.resolve(null);
-
-        // If local server responds quickly with a complete profile, don't block on cold Firestore
-        srvProfileResult = await serverCheckPromise;
-        const srvProfile = srvProfileResult?.profile || null;
-        const srvComplete = Boolean(
-          srvProfile &&
-            isProfileComplete({
-              displayName: srvProfile.displayName,
-              handle: srvProfile.handle,
-              whatsappNumber: srvProfile.whatsappNumber || srvProfile.phoneOrDiscord,
-              email: srvProfile.email || user.email || '',
-            }) &&
-            (srvProfile.onboardingCompleted === true ||
-              (hasTripleName(srvProfile.displayName) &&
-                isValidWhatsappNumber(srvProfile.whatsappNumber || srvProfile.phoneOrDiscord)))
-        );
-
-        if (srvComplete) {
-          // Immediately unblock UI while Firestore syncs in background
-          cloudSnapResult = null;
-        } else {
-          cloudSnapResult = await firestoreCheckPromise;
-        }
       } finally {
         setCheckingAuthProfile(false);
       }
 
+      const d = cloudSnap && cloudSnap.exists() ? (cloudSnap.data() as Record<string, any>) : null;
       const sp = srvProfileResult?.profile || null;
-      const d =
-        cloudSnapResult && cloudSnapResult.exists()
-          ? (cloudSnapResult.data() as {
-              displayName?: string;
-              handle?: string;
-              whatsappNumber?: string;
-              email?: string;
-              city?: string;
-              onboardingCompleted?: boolean;
-            })
-          : null;
 
       const hasStoredCompletion = Boolean(
-        sp?.onboardingCompleted === true ||
-          d?.onboardingCompleted === true ||
+        d?.onboardingCompleted === true ||
+          sp?.onboardingCompleted === true ||
           localDone ||
-          (d && hasTripleName(d.displayName) && isValidWhatsappNumber(d.whatsappNumber)) ||
+          (d &&
+            hasTripleName(d.displayName) &&
+            isValidWhatsappNumber(d.whatsappNumber || d.phoneOrDiscord)) ||
           (sp &&
             hasTripleName(sp.displayName) &&
             isValidWhatsappNumber(sp.whatsappNumber || sp.phoneOrDiscord))
@@ -1528,11 +1495,18 @@ export default function App() {
         : '';
 
       const resolvedWhatsapp = hasStoredCompletion
-        ? [d?.whatsappNumber, sp?.whatsappNumber, sp?.phoneOrDiscord, localCachedProfile?.whatsappNumber]
+        ? [
+            d?.whatsappNumber,
+            d?.phoneOrDiscord,
+            sp?.whatsappNumber,
+            sp?.phoneOrDiscord,
+            localCachedProfile?.whatsappNumber,
+          ]
             .map((w) => sanitizeWhatsappInput(w))
             .find((w) => isValidWhatsappNumber(w)) ||
           sanitizeWhatsappInput(
             d?.whatsappNumber ||
+              d?.phoneOrDiscord ||
               sp?.whatsappNumber ||
               sp?.phoneOrDiscord ||
               localCachedProfile?.whatsappNumber ||
@@ -1870,56 +1844,27 @@ export default function App() {
 
   const handleGooglePopupSignIn = async () => {
     try {
-      setCheckingAuthProfile(true);
-      const result = await signInWithGoogleSmart();
-      if (result.status === 'redirected') {
+      await signInWithGoogleSmart();
+    } catch (err: any) {
+      const code = String(err?.code || '');
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
         return;
       }
-      if (result.status === 'signed_in' && result.credential?.user) {
-        const signedInUser = result.credential.user;
-        const hint: CachedAuthUserHint = {
-          uid: signedInUser.uid,
-          displayName: signedInUser.displayName || signedInUser.email?.split('@')[0] || '',
-          email: signedInUser.email || '',
-          photoURL: signedInUser.photoURL || undefined,
-        };
-        setCachedAuthHint(hint);
-        try {
-          window.localStorage.setItem('arena_last_signed_user', JSON.stringify(hint));
-        } catch {
-          // ignore
-        }
-        setFirebaseUser(signedInUser);
-        setAuthReady(true);
-        if (signedInUser.emailVerified) {
-          isCurrentUserFirestoreAdmin()
-            .then((isAdm) => {
-              setCloudAdminVerified(isAdm);
-              if (isAdm) {
-                setAdminLockedManually(false);
-                setIntroFinished(true);
-              }
-            })
-            .catch(() => {});
-        }
-      }
-      // onAuthStateChanged resolves server + Firestore profile quickly and toggles prompt cleanly
-    } catch (err: unknown) {
-      setCheckingAuthProfile(false);
-      const code = (err as { code?: string })?.code;
-      if (code === 'auth/in-app-browser' || code === 'auth/operation-not-supported-in-this-environment') {
+      if (code === 'auth/popup-blocked') {
         showToast(
           isAr
-            ? 'المتصفح الداخلي يمنع دخول Google. افتح الرابط في Chrome أو Safari أو تصفح كزائر.'
-            : 'In-app browser blocks Google login. Open in Chrome/Safari or browse as guest.',
+            ? 'المتصفح منع نافذة تسجيل الدخول بـ Google. اسمح بالنوافذ المنبثقة أو افتح الموقع في Chrome/Safari.'
+            : 'Browser blocked the Google Sign-In popup. Allow popups or open the site in Chrome/Safari.',
           'error'
         );
-      } else if (code !== 'auth/popup-closed-by-user' && code !== 'auth/cancelled-popup-request') {
-        showToast(
-          isAr ? 'تعذر إتمام تسجيل الدخول عبر Google.' : 'Unable to complete Google Sign-In.',
-          'error'
-        );
+        return;
       }
+      showToast(
+        isAr
+          ? 'تعذر تسجيل الدخول بـ Google. تأكد من فتح الموقع في متصفح خارجي والمحاولة مرة أخرى.'
+          : 'Unable to sign in with Google. Open the site in an external browser and try again.',
+        'error'
+      );
     }
   };
 
@@ -2112,26 +2057,23 @@ export default function App() {
         }
       }
 
-      // Background cloud sync so saving finishes immediately even on slow mobile connections
       if (activeUser && activeUser.emailVerified) {
-        void setDoc(
+        await setDoc(
           doc(db, 'users', activeUser.uid),
           {
             uid: activeUser.uid,
-            displayName: nextState.profile.displayName.slice(0, 80),
-            handle: nextState.profile.handle.slice(0, 50),
-            email: (nextState.profile.email || activeUser.email || '').slice(0, 120),
-            whatsappNumber: sanitizeWhatsappInput(
-              nextState.profile.whatsappNumber || nextState.profile.phoneOrDiscord || ''
-            ),
-            city: (nextState.profile.city || 'القاهرة').slice(0, 60),
+            displayName: nextState.profile.displayName,
+            handle: nextState.profile.handle,
+            whatsappNumber: nextState.profile.whatsappNumber || '',
+            phoneOrDiscord: nextState.profile.whatsappNumber || '',
+            email: nextState.profile.email || activeUser.email || '',
+            city: nextState.profile.city || 'القاهرة',
+            photoURL: activeUser.photoURL || nextState.profile.photoURL || '',
             onboardingCompleted: Boolean(nextState.profile.onboardingCompleted),
             updatedAt: serverTimestamp(),
           },
           { merge: true }
-        ).catch((err) => {
-          console.warn('Firestore profile sync warning:', err);
-        });
+        ).catch(() => {});
         syncProfileAndDirectoryToFirestore(nextState.profile).catch(() => {});
       }
 
@@ -3090,25 +3032,29 @@ export default function App() {
 
   const handleConnectGmailSender = async (): Promise<string | null> => {
     try {
-      const { email } = await connectGmailSender();
-      const resolved = email || firebaseUser?.email || 'Gmail';
-      setGmailConnectedEmail(resolved);
-      showToast(
-        isAr
-          ? `تم ربط بريد ${resolved} للإرسال المباشر بنجاح.`
-          : `Connected ${resolved} for direct email sending.`
-      );
-      return resolved;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (!msg.includes('popup-closed-by-user')) {
+      const result = await connectGmailSender();
+      if (result?.accessToken) {
+        const sender = result.email || getGmailSenderEmail() || '';
+        setGmailConnectedEmail(sender || null);
         showToast(
           isAr
-            ? 'تعذر ربط حساب Gmail. تأكد من السماح بالنافذة المنبثقة وصلاحية الإرسال.'
-            : 'Unable to connect Gmail. Please allow the popup and grant send permission.',
-          'error'
+            ? `تم ربط حساب الإرسال التلقائي بنجاح (${sender || 'Gmail'}).`
+            : `Auto-email sender connected (${sender || 'Gmail'}).`
         );
+        return sender || null;
       }
+      return null;
+    } catch (err: any) {
+      const code = String(err?.code || '');
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        return null;
+      }
+      showToast(
+        isAr
+          ? 'تعذر ربط حساب Gmail للإرسال التلقائي. تأكد من السماح بالنوافذ المنبثقة والمحاولة مجدداً.'
+          : 'Unable to connect Gmail sender. Allow popups and try again.',
+        'error'
+      );
       return null;
     }
   };
@@ -3116,93 +3062,53 @@ export default function App() {
   const handleDisconnectGmailSender = () => {
     clearGmailAccessToken();
     setGmailConnectedEmail(null);
-    showToast(isAr ? 'تم فصل الإرسال المباشر عبر Gmail.' : 'Disconnected direct Gmail sender.');
+    showToast(isAr ? 'تم فصل ربط Gmail للإرسال التلقائي.' : 'Disconnected Gmail auto-sender.');
   };
 
   const handleSendViaGmailOAuth = async (
     targets: EmailDispatchTarget[]
   ): Promise<{ sent: number; failed: number }> => {
     if (!targets.length) return { sent: 0, failed: 0 };
-
-    let token = getGmailAccessToken();
-    let senderEmail = getGmailSenderEmail() || gmailConnectedEmail || firebaseUser?.email || null;
-
-    if (!token) {
-      try {
-        const connected = await connectGmailSender();
-        token = connected.accessToken;
-        senderEmail = connected.email || senderEmail;
-        setGmailConnectedEmail(senderEmail);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : '';
-        if (!msg.includes('popup-closed-by-user')) {
-          showToast(
-            isAr
-              ? 'يرجى الموافقة على ربط حساب Gmail لإتمام الإرسال المباشر.'
-              : 'Please grant Gmail permission to send directly.',
-            'error'
-          );
-        }
+    let accessToken = getGmailAccessToken();
+    let senderEmail = getGmailSenderEmail() || gmailConnectedEmail || '';
+    if (!accessToken) {
+      const connected = await connectGmailSender().catch(() => null);
+      if (!connected?.accessToken) {
+        showToast(
+          isAr
+            ? 'يرجى ربط حساب Gmail أولاً لإرسال الإيميلات تلقائياً.'
+            : 'Please connect your Gmail sender first to send emails automatically.',
+          'error'
+        );
         return { sent: 0, failed: targets.length };
       }
+      accessToken = connected.accessToken;
+      senderEmail = connected.email || senderEmail;
+      setGmailConnectedEmail(senderEmail || null);
     }
-
-    let sent = 0;
-    let failed = 0;
-    let tokenExpired = false;
-
-    for (const target of targets) {
-      const res = await sendEmailViaGmailApi({
-        accessToken: token,
-        to: target.email,
-        subject: target.subject,
-        text: target.text,
-        html: target.html,
-        fromEmail: senderEmail,
-      });
-      if (res.ok) {
-        sent += 1;
-      } else {
-        failed += 1;
-        if (res.status === 401 || res.status === 403) {
-          tokenExpired = true;
-          clearGmailAccessToken();
-          setGmailConnectedEmail(null);
-          break;
-        }
-      }
-    }
-
-    if (tokenExpired) {
+    const res = await sendEmailViaGmailApi(accessToken, senderEmail, targets);
+    if (res.sent > 0 && res.failed === 0) {
       showToast(
         isAr
-          ? 'انتهت جلسة صلاحية Gmail. اضغط «ربط Gmail للإرسال المباشر» وأعد المحاولة.'
-          : 'Gmail authorization expired. Please reconnect Gmail and try again.',
-        'error'
+          ? `تم إرسال ${res.sent} رسالة بريد إلكتروني تلقائياً بنجاح.`
+          : `Auto-sent ${res.sent} email(s) via Gmail.`
       );
-    } else if (sent > 0 && failed === 0) {
+    } else if (res.sent > 0) {
       showToast(
         isAr
-          ? `تم إرسال الرسالة مباشرة عبر Gmail (${senderEmail || 'حسابك'}) إلى ${sent} لاعب!`
-          : `Sent directly via Gmail (${senderEmail || 'your account'}) to ${sent} player(s)!`
-      );
-    } else if (sent > 0 && failed > 0) {
-      showToast(
-        isAr
-          ? `تم الإرسال إلى ${sent} لاعب، وتعذر الإرسال إلى ${failed}.`
-          : `Sent to ${sent} player(s), failed for ${failed}.`,
+          ? `تم إرسال ${res.sent} رسالة وتعذر إرسال ${res.failed}.`
+          : `Sent ${res.sent} email(s), ${res.failed} failed.`,
         'error'
       );
     } else {
       showToast(
         isAr
-          ? 'تعذر إرسال البريد عبر Gmail. تأكد من صلاحيات الحساب وأعد المحاولة.'
-          : 'Failed to send email via Gmail API.',
+          ? 'تعذر إرسال الرسائل عبر Gmail. أعد ربط الحساب وحاول مجدداً.'
+          : 'Failed to send emails via Gmail. Reconnect your account and retry.',
         'error'
       );
     }
-
-    return { sent, failed };
+    return res;
   };
 
   const handleUpdateMatchSchedule = async (
@@ -3263,7 +3169,7 @@ export default function App() {
         cleanAt !== 'لم يتحدد' &&
         emailTargets.length > 0 &&
         !data.state?.emailServiceConfigured &&
-        getGmailAccessToken()
+        Boolean(getGmailAccessToken())
       ) {
         const gmailRes = await handleSendViaGmailOAuth(emailTargets);
         autoGmailSent = gmailRes.sent;
@@ -3357,7 +3263,7 @@ export default function App() {
         cleanAt !== 'لم يتحدد' &&
         emailTargets.length > 0 &&
         !data.state?.emailServiceConfigured &&
-        getGmailAccessToken()
+        Boolean(getGmailAccessToken())
       ) {
         const gmailRes = await handleSendViaGmailOAuth(emailTargets);
         autoGmailSent = gmailRes.sent;
@@ -3435,7 +3341,7 @@ export default function App() {
       if (
         emailTargets.length > 0 &&
         !data.state?.emailServiceConfigured &&
-        getGmailAccessToken()
+        Boolean(getGmailAccessToken())
       ) {
         const gmailRes = await handleSendViaGmailOAuth(emailTargets);
         autoGmailSent = gmailRes.sent;
@@ -3548,7 +3454,7 @@ export default function App() {
       if (
         emailTargets.length > 0 &&
         !data.state?.emailServiceConfigured &&
-        getGmailAccessToken()
+        Boolean(getGmailAccessToken())
       ) {
         const gmailRes = await handleSendViaGmailOAuth(emailTargets);
         autoGmailSent = gmailRes.sent;

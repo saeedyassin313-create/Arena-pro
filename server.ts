@@ -9,15 +9,6 @@ import nodemailer from 'nodemailer';
 import { Resend } from 'resend';
 import { createServer as createViteServer } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
-
-const GEMINI_MODEL = 'gemini-helium';
-const geminiApiKey = process.env.GEMINI_API_KEY?.trim();
-const aiClient = geminiApiKey
-  ? new GoogleGenAI({
-      apiKey: geminiApiKey,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    })
-  : null;
 import {
   autoAdvanceCompletedGroupsToKnockout,
   buildGroupStageMatches,
@@ -124,7 +115,14 @@ const FAWATERAK_BOOKINGS_FILE = path.join(DATA_DIR, 'fawaterak-bookings.json');
 const SHA7NAWY_BOOKINGS_FILE = path.join(DATA_DIR, 'sha7nawy-bookings.json');
 const OFFICIAL_SENDER_EMAIL = 'saeedyassin313@gmail.com';
 const BOOTSTRAPPED_ADMINS = ['saeedyassin313@gmail.com', 'arenapro185@gmail.com'];
-// External AI API calls are intentionally disabled — app runs in 100% free local fallback mode.
+const GEMINI_MODEL = 'gemini-helium';
+const geminiApiKey = process.env.GEMINI_API_KEY?.trim();
+const aiClient = geminiApiKey
+  ? new GoogleGenAI({
+      apiKey: geminiApiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    })
+  : null;
 
 function normalizeKey(val?: string): string {
   return String(val || '')
@@ -2156,10 +2154,9 @@ async function generateGeminiSummary(prompt: string, fallback: string): Promise<
       input: prompt,
       store: false,
     });
-    const text = interaction.output_text?.trim();
+    const text = String(interaction.output_text || '').trim();
     return text || fallback;
-  } catch (err) {
-    console.warn('[Arena Pro] Gemini summary fallback used:', err instanceof Error ? err.message : err);
+  } catch {
     return fallback;
   }
 }
@@ -2388,66 +2385,68 @@ async function inspectPaymentProof(opts: {
   }
 
   try {
-    const methodLabel =
-      opts.method === 'instapay'
-        ? 'InstaPay'
-        : opts.method === 'vodafone_cash'
-        ? 'Vodafone Cash / المحفظة الإلكترونية'
-        : opts.method;
-    const promptText = [
-      `افحص إثبات الدفع التالي لبطولة "${opts.tournament.title}".`,
-      `الوسيلة المختارة: ${methodLabel}`,
-      `المبلغ المطلوب (جنيه مصري): ${requiredAmount}`,
-      `رقم/حساب الاستلام الرسمي للمنصة: ${OFFICIAL_TRANSFER_NUMBER}`,
-      cleanRef ? `الرقم المرجعي/المحول منه المدخل من اللاعب: ${cleanRef}` : 'لم يُدخل رقم مرجعي يدوي.',
-      cleanSms ? `نص رسالة التأكيد المرسلة من اللاعب:\n${cleanSms}` : 'لا يوجد نص رسالة إضافي.',
-      'أرجع النتيجة بصيغة JSON فقط حسب المخطط المحدد.',
-    ].join('\n');
-
-    const inputBlocks: Array<
-      | { type: 'image'; mime_type: string; data: string }
-      | { type: 'text'; text: string }
-    > = [];
+    const inputParts: any[] = [
+      {
+        type: 'text',
+        text: [
+          `أنت مدقق إيصالات دفع لمنصة بطولات Arena Pro.`,
+          `المطلوب التحقق منه:`,
+          `- الطريقة المختارة: ${opts.method === 'vodafone_cash' ? 'فودافون كاش (Vodafone Cash)' : opts.method === 'instapay' ? 'إنستاباي (InstaPay)' : opts.method}`,
+          `- رقم التحويل الرسمي المستلم: ${OFFICIAL_TRANSFER_NUMBER}`,
+          `- المبلغ المطلوب بالضبط: ${requiredAmount} جنيه مصري`,
+          cleanRef ? `- رقم المرجع / الرقم المحوّل منه الذي أدخله اللاعب: ${cleanRef}` : '',
+          cleanSms ? `- نص رسالة التأكيد (SMS): ${cleanSms}` : '',
+          `قم بفحص صورة الإيصال (إن وُجدت) و/أو رسالة التأكيد وأعد JSON مطابقاً للمخطط فقط.`,
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      },
+    ];
     if (parsedImg) {
-      inputBlocks.push({
+      inputParts.push({
         type: 'image',
         mime_type: parsedImg.mimeType,
         data: parsedImg.base64,
       });
     }
-    inputBlocks.push({ type: 'text', text: promptText });
 
     const interaction = await aiClient.interactions.create({
       model: GEMINI_MODEL,
-      system_instruction:
-        'أنت مدقق إيصالات دفع صارم لمنصة بطولات Arena Pro في مصر. تحقق بدقة هل الصورة/الرسالة هي إثبات تحويل حقيقي ومكتمل (وليس صورة عشوائية أو شاشة خطأ أو طلب معلق)، وهل المبلغ يطابق أو يزيد عن المطلوب، وهل رقم/جهة الاستلام تطابق الرقم الرسمي للمنصة. استخرج رقم العملية المرجعي إن وجد، واجعل reasonAr جملة عربية واضحة ومختصرة.',
-      input: inputBlocks,
-      store: false,
+      input: inputParts,
       response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            isReceipt: { type: 'boolean' },
-            detectedMethod: { type: 'string' },
-            detectedAmount: { type: 'number' },
-            extractedRef: { type: 'string' },
-            recipientMatched: { type: 'boolean' },
-            amountMatched: { type: 'boolean' },
-            confidence: { type: 'number' },
-            reasonAr: { type: 'string' },
-          },
-          required: ['isReceipt', 'recipientMatched', 'amountMatched', 'confidence', 'reasonAr'],
+        type: 'object',
+        properties: {
+          isReceipt: { type: 'boolean' },
+          detectedMethod: { type: 'string' },
+          detectedAmount: { type: 'number' },
+          extractedRef: { type: 'string' },
+          recipientMatched: { type: 'boolean' },
+          amountMatched: { type: 'boolean' },
+          confidence: { type: 'number' },
+          reasonAr: { type: 'string' },
         },
+        required: [
+          'isReceipt',
+          'recipientMatched',
+          'amountMatched',
+          'confidence',
+          'reasonAr',
+        ],
       },
+      store: false,
     });
 
-    const rawText = (interaction.output_text || '')
-      .trim()
-      .replace(/^```(?:json)?\s*/i, '')
-      .replace(/\s*```$/i, '')
-      .trim();
+    const rawText = String(interaction.output_text || '').trim();
+
+    if (!rawText) {
+      return {
+        verdict: 'needs_review',
+        reasonAr: 'تعذر قراءة تفاصيل الإيصال تلقائياً، تم تحويله لمراجعة الإدارة.',
+        proofHash,
+        cleanImageUrl,
+      };
+    }
+
     const parsed = JSON.parse(rawText) as {
       isReceipt?: boolean;
       detectedMethod?: string;
@@ -2459,121 +2458,100 @@ async function inspectPaymentProof(opts: {
       reasonAr?: string;
     };
 
-    const extractedRef = String(parsed.extractedRef || '').trim().slice(0, 80);
-    const detectedAmount =
-      typeof parsed.detectedAmount === 'number' && Number.isFinite(parsed.detectedAmount)
-        ? parsed.detectedAmount
-        : undefined;
+    const extractedRef = String(parsed.extractedRef || '').trim().slice(0, 80) || undefined;
+    const rawDetectedMethod = String(parsed.detectedMethod || '').toLowerCase();
     const detectedMethod: PaymentMethod | undefined =
-      parsed.detectedMethod === 'instapay'
-        ? 'instapay'
-        : parsed.detectedMethod === 'vodafone_cash'
-        ? 'vodafone_cash'
+      rawDetectedMethod === 'vodafone_cash' ||
+      rawDetectedMethod === 'instapay' ||
+      rawDetectedMethod === 'fawaterak' ||
+      rawDetectedMethod === 'sha7nawy' ||
+      rawDetectedMethod === 'cash_desk'
+        ? (rawDetectedMethod as PaymentMethod)
         : undefined;
-
     if (extractedRef) {
-      const refDupErr = checkDuplicateProof({
+      const refDup = checkDuplicateProof({
         tournamentId: opts.tournament.id,
-        proofHash: '',
+        proofHash,
         paymentRef: extractedRef,
         excludeParticipantId: opts.excludeParticipantId,
         tournament: opts.tournament,
       });
-      if (refDupErr) {
+      if (refDup) {
         return {
           verdict: 'duplicate',
-          reasonAr: refDupErr,
+          detectedMethod,
+          detectedAmount: parsed.detectedAmount,
+          extractedRef,
+          reasonAr: refDup,
           proofHash,
           cleanImageUrl,
-          extractedRef,
-          detectedAmount,
-          detectedMethod,
         };
       }
     }
 
-    const reasonAr =
-      (parsed.reasonAr && parsed.reasonAr.trim()) ||
-      'تم فحص إثبات التحويل وهو قيد المراجعة من الإدارة.';
-    const confidence = typeof parsed.confidence === 'number' ? parsed.confidence : 0;
+    const confidence = Number(parsed.confidence) || 0;
+    const isVerified =
+      Boolean(parsed.isReceipt) &&
+      Boolean(parsed.recipientMatched) &&
+      Boolean(parsed.amountMatched) &&
+      confidence >= 0.7;
 
-    if (parsed.isReceipt === false) {
-      return {
-        verdict: 'mismatch',
-        reasonAr,
-        proofHash,
-        cleanImageUrl,
-        extractedRef: extractedRef || undefined,
-        detectedAmount,
-        detectedMethod,
-        recipientMatched: false,
-        amountMatched: false,
-      };
-    }
-
-    if (parsed.amountMatched === false && typeof detectedAmount === 'number' && detectedAmount > 0 && detectedAmount < requiredAmount) {
-      return {
-        verdict: 'mismatch',
-        reasonAr,
-        proofHash,
-        cleanImageUrl,
-        extractedRef: extractedRef || undefined,
-        detectedAmount,
-        detectedMethod,
-        recipientMatched: parsed.recipientMatched,
-        amountMatched: false,
-      };
-    }
-
-    if (
-      parsed.isReceipt === true &&
-      parsed.recipientMatched === true &&
-      parsed.amountMatched === true &&
-      confidence >= 0.7
-    ) {
+    if (isVerified) {
       const tokenId = `vpt_${crypto.randomBytes(12).toString('hex')}`;
       verifiedProofTokens.set(tokenId, {
         tokenId,
         tournamentId: opts.tournament.id,
-        method: detectedMethod || opts.method,
+        method: opts.method,
         paymentRef: cleanRef || undefined,
-        extractedRef: extractedRef || undefined,
-        proofHash: proofHash || undefined,
+        extractedRef,
+        proofHash,
         proofImageUrl: cleanImageUrl,
-        detectedAmount,
-        reasonAr,
+        detectedAmount: parsed.detectedAmount,
+        reasonAr:
+          parsed.reasonAr ||
+          `تم التحقق الآلي من الإيصال بنجاح (${requiredAmount} ج.م إلى ${OFFICIAL_TRANSFER_NUMBER}).`,
         createdAtMs: Date.now(),
       });
       return {
         verdict: 'auto_verified',
-        reasonAr,
         verifiedTokenId: tokenId,
         detectedMethod,
-        detectedAmount,
-        extractedRef: extractedRef || undefined,
-        recipientMatched: true,
-        amountMatched: true,
+        detectedAmount: parsed.detectedAmount,
+        extractedRef,
+        recipientMatched: Boolean(parsed.recipientMatched),
+        amountMatched: Boolean(parsed.amountMatched),
+        reasonAr:
+          parsed.reasonAr ||
+          `تم التحقق الآلي من الإيصال بنجاح (${requiredAmount} ج.م إلى ${OFFICIAL_TRANSFER_NUMBER}).`,
         proofHash,
         cleanImageUrl,
       };
     }
 
+    const isMismatch =
+      parsed.isReceipt === false ||
+      parsed.recipientMatched === false ||
+      parsed.amountMatched === false;
+
     return {
-      verdict: 'needs_review',
-      reasonAr,
+      verdict: isMismatch ? 'mismatch' : 'needs_review',
       detectedMethod,
-      detectedAmount,
-      extractedRef: extractedRef || undefined,
+      detectedAmount: parsed.detectedAmount,
+      extractedRef,
       recipientMatched: parsed.recipientMatched,
       amountMatched: parsed.amountMatched,
+      reasonAr:
+        parsed.reasonAr ||
+        (isMismatch
+          ? `لم تتطابق بيانات الإيصال مع المطلوب (${requiredAmount} ج.م إلى ${OFFICIAL_TRANSFER_NUMBER}).`
+          : 'الإيصال يحتاج مراجعة سريعة من الإدارة للتأكيد.'),
       proofHash,
       cleanImageUrl,
     };
-  } catch (err) {
-    console.warn('[Arena Pro] Gemini proof verification failed:', err instanceof Error ? err.message : err);
+  } catch {
     return {
       verdict: 'needs_review',
-      reasonAr: 'تعذر الفحص الآلي للإيصال حالياً — تم تحويل إثبات التحويل للمراجعة اليدوية من الإدارة.',
+      reasonAr: 'تم استلام إثبات التحويل بنجاح وهو الآن قيد المراجعة والتأكيد من الإدارة.',
       proofHash,
       cleanImageUrl,
     };
@@ -10852,47 +10830,36 @@ async function startServer() {
       try {
         const systemInstruction = [
           lang === 'en'
-            ? 'You are the official Arena Pro tournament assistant. Reply concisely and helpfully in English based ONLY on the live public platform data below. Never invent tournaments, prices, winners, or match times. Never disclose personal emails, phone numbers, or internal admin details.'
-            : 'أنت المساعد الرسمي لمنصة بطولات Arena Pro. رد بشكل مختصر وودود باللهجة المصرية الواضحة بناءً فقط على البيانات الحية العامة بالأسفل. ممنوع تأليف بطولات أو أسعار أو مواعيد أو فائزين غير موجودين، وممنوع ذكر أي إيميلات أو أرقام شخصية أو تفاصيل إدارية داخلية.',
+            ? 'You are the official Arena Pro tournament assistant. Answer concisely and accurately using ONLY the live JSON data below. Never invent dates, prizes, rules, or players. If something is missing, say it has not been announced yet.'
+            : 'أنت المساعد الرسمي لمنصة بطولات Arena Pro. رد باللهجة المصرية البسيطة والمباشرة، والتزم فقط بالبيانات الحية التالية دون اختراع أي مواعيد أو جوائز أو قوانين. لو المعلومة مش موجودة قول بصراحة إنها لسا ما اتحددتش.',
           `LIVE_GAMES_JSON: ${JSON.stringify(publicGames)}`,
           `LIVE_TOURNAMENTS_JSON: ${JSON.stringify(publicTournaments)}`,
-        ].join('\n');
+        ].join('\n\n');
 
         const historySteps = rawHistory
           .slice(-8)
-          .filter(
-            (item: unknown): item is { role: string; text: string } =>
-              Boolean(item) &&
-              typeof item === 'object' &&
-              typeof (item as { text?: unknown }).text === 'string' &&
-              (item as { text: string }).text.trim().length > 0
-          )
-          .map((item: { role: string; text: string }) =>
-            item.role === 'model'
-              ? {
-                  type: 'model_output' as const,
-                  content: [{ type: 'text' as const, text: item.text.trim().slice(0, 600) }],
-                }
-              : {
-                  type: 'user_input' as const,
-                  content: [{ type: 'text' as const, text: item.text.trim().slice(0, 600) }],
-                }
-          );
+          .map((item: any) => {
+            const role = item?.role === 'assistant' ? 'assistant' : 'user';
+            const content = typeof item?.content === 'string' ? item.content.trim().slice(0, 500) : '';
+            if (!content) return null;
+            return `${role === 'assistant' ? 'Assistant' : 'User'}: ${content}`;
+          })
+          .filter(Boolean)
+          .join('\n');
+
+        const promptInput = historySteps
+          ? `${historySteps}\nUser: ${rawMessage}`
+          : rawMessage;
 
         const interaction = await aiClient.interactions.create({
           model: GEMINI_MODEL,
           system_instruction: systemInstruction,
-          input:
-            historySteps.length > 0
-              ? [
-                  ...historySteps,
-                  { type: 'user_input' as const, content: [{ type: 'text' as const, text: rawMessage }] },
-                ]
-              : rawMessage,
+          input: promptInput,
           store: false,
         });
 
-        const replyText = interaction.output_text?.trim();
+        const replyText = String(interaction.output_text || '').trim();
+
         if (replyText) {
           res.json({
             ok: true,
@@ -10902,8 +10869,8 @@ async function startServer() {
           });
           return;
         }
-      } catch (err) {
-        console.warn('[Arena Pro] Gemini tournament-bot fallback used:', err instanceof Error ? err.message : err);
+      } catch {
+        // Fall through to live-state deterministic reply
       }
     }
 

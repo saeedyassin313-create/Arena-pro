@@ -1,6 +1,6 @@
 import { useState } from 'react';
+import { LogOut } from 'lucide-react';
 import { signOut, type User } from 'firebase/auth';
-import { LogIn, LogOut } from 'lucide-react';
 import { auth, signInWithGoogleSmart } from '../firebase.ts';
 import { useLanguage } from '../i18n/LanguageContext.tsx';
 
@@ -22,6 +22,29 @@ interface AuthButtonProps {
   onSignedOut?: () => void;
 }
 
+function GoogleIcon() {
+  return (
+    <svg viewBox="0 0 24 24" className="w-4 h-4 shrink-0" aria-hidden="true">
+      <path
+        fill="#EA4335"
+        d="M12 10.2v3.9h5.5c-.2 1.2-1.4 3.5-5.5 3.5-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.1.8 3.9 1.5l2.6-2.5C16.8 3 14.6 2 12 2 6.5 2 2 6.5 2 12s4.5 10 10 10c5.8 0 9.6-4.1 9.6-9.8 0-.7-.1-1.2-.2-1.8H12z"
+      />
+      <path
+        fill="#34A853"
+        d="M3.5 7.4l3.2 2.3C7.6 7.5 9.6 6 12 6c1.9 0 3.1.8 3.9 1.5l2.6-2.5C16.8 3 14.6 2 12 2 8.2 2 4.9 4.2 3.5 7.4z"
+      />
+      <path
+        fill="#FBBC05"
+        d="M12 22c2.6 0 4.8-.9 6.4-2.4l-3-2.5c-.8.6-1.9 1-3.4 1-2.6 0-4.8-1.7-5.6-4.1l-3.2 2.5C4.7 19.7 8.1 22 12 22z"
+      />
+      <path
+        fill="#4285F4"
+        d="M21.6 12.2c0-.7-.1-1.2-.2-1.8H12v3.9h5.5c-.3 1.4-1.1 2.5-2.1 3.2l3 2.5c1.8-1.6 3.2-4.2 3.2-7.8z"
+      />
+    </svg>
+  );
+}
+
 export function AuthButton({
   user,
   authReady,
@@ -38,25 +61,28 @@ export function AuthButton({
   const handleSignIn = async () => {
     setBusy(true);
     try {
-      const result = await signInWithGoogleSmart();
-      if (result.status === 'signed_in') {
-        onSignedIn?.(result.credential.user);
+      const res = await signInWithGoogleSmart();
+      if (res.status === 'signed_in' && res.credential.user) {
+        onSignedIn?.(res.credential.user);
       }
-    } catch (err) {
-      const code = (err as { code?: string })?.code || '';
-      const msg =
-        code === 'auth/in-app-browser' || code === 'auth/operation-not-supported-in-this-environment'
-          ? isAr
-            ? 'المتصفح الداخلي يمنع دخول Google. افتح الرابط في Chrome أو Safari من القائمة.'
-            : 'In-app browser blocks Google login. Please open this page in Chrome or Safari.'
-          : err instanceof Error && err.message.includes('popup-closed-by-user')
-          ? isAr
-            ? 'تم إغلاق نافذة تسجيل الدخول قبل الإكمال.'
-            : 'Sign-in window was closed before completing.'
-          : isAr
-          ? 'تعذر تسجيل الدخول عبر Google. حاول مرة أخرى.'
-          : 'Could not sign in with Google. Please try again.';
-      onAuthError?.(msg);
+    } catch (err: any) {
+      const code = String(err?.code || '');
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        return;
+      }
+      if (code === 'auth/popup-blocked') {
+        onAuthError?.(
+          isAr
+            ? 'المتصفح منع نافذة تسجيل الدخول بـ Google. اسمح بالنوافذ المنبثقة أو افتح الموقع في Chrome/Safari.'
+            : 'Browser blocked the Google Sign-In popup. Allow popups or open the site in Chrome/Safari.'
+        );
+        return;
+      }
+      onAuthError?.(
+        isAr
+          ? 'تعذر تسجيل الدخول بـ Google. تأكد من فتح الموقع في متصفح خارجي والمحاولة مرة أخرى.'
+          : 'Unable to sign in with Google. Open the site in an external browser and try again.'
+      );
     } finally {
       setBusy(false);
     }
@@ -134,7 +160,7 @@ export function AuthButton({
       onClick={handleSignIn}
       className="min-h-[38px] sm:min-h-[40px] px-2.5 sm:px-3.5 py-1.5 sm:py-2 rounded-xl bg-white hover:bg-slate-100 disabled:bg-slate-700 text-[#070811] text-xs font-extrabold flex items-center gap-1.5 sm:gap-2 whitespace-nowrap shrink-0 transition-colors arena-google-btn"
     >
-      <LogIn className="w-3.5 h-3.5 shrink-0" />
+      <GoogleIcon />
       <span className="sm:hidden">
         {busy ? (isAr ? 'دخول...' : '...') : isAr ? 'دخول' : 'Sign In'}
       </span>

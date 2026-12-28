@@ -58,122 +58,122 @@ async function getArenaLogoBase64(): Promise<string | null> {
   return cachedLogoBase64Promise;
 }
 
-export async function sendEmailViaGmailApi(opts: {
+function encodeMimeHeader(value: string): string {
+  return `=?UTF-8?B?${utf8ToBase64(value)}?=`;
+}
+
+export interface SendGmailParams {
   accessToken: string;
   to: string;
   subject: string;
   text: string;
   html: string;
   fromEmail?: string | null;
-  replyToEmail?: string | null;
-}): Promise<{ ok: boolean; status: number; error?: string }> {
-  const seed = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-  const altBoundary = `arena_pro_alt_${seed}`;
-  const relBoundary = `arena_pro_rel_${seed}`;
-  const encodedSubject = `=?UTF-8?B?${utf8ToBase64(opts.subject)}?=`;
+}
 
-  const wantsLogo =
-    opts.html.includes('arena_pro_bottom_logo.png') || opts.html.includes(ARENA_LOGO_CID);
-  const logoBase64 = wantsLogo ? await getArenaLogoBase64() : null;
-  const preparedHtml = logoBase64
-    ? opts.html.replace(
-        /(src=["'])(?:https?:\/\/[^"']*)?\/assets\/aistudio\/arena_pro_bottom_logo\.png(["'])/gi,
-        `$1cid:${ARENA_LOGO_CID}$2`
-      )
-    : opts.html;
+async function sendSingleEmailViaGmailApi(
+  params: SendGmailParams
+): Promise<{ ok: boolean; status: number; error?: string }> {
+  const to = params.to.trim();
+  if (!to || !params.accessToken) {
+    return { ok: false, status: 400, error: 'Missing recipient or access token.' };
+  }
+
+  const altBoundary = `arena_alt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const relBoundary = `arena_rel_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const logoB64 = params.html.includes(`cid:${ARENA_LOGO_CID}`)
+    ? await getArenaLogoBase64()
+    : null;
 
   const headers: string[] = [];
-  const cleanFrom = opts.fromEmail && opts.fromEmail.includes('@') ? opts.fromEmail.trim() : '';
-  const cleanReplyTo =
-    opts.replyToEmail && opts.replyToEmail.includes('@')
-      ? opts.replyToEmail.trim()
-      : cleanFrom;
-
-  if (cleanFrom) {
-    headers.push(`From: Arena Pro <${cleanFrom}>`);
+  if (params.fromEmail) {
+    headers.push(`From: Arena Pro <${params.fromEmail.trim()}>`);
   }
-  if (cleanReplyTo) {
-    headers.push(`Reply-To: ${cleanReplyTo}`);
-  }
+  headers.push(`To: ${to}`);
+  headers.push(`Subject: ${encodeMimeHeader(params.subject)}`);
+  headers.push('MIME-Version: 1.0');
 
-  headers.push(`To: ${opts.to}`, `Subject: ${encodedSubject}`, `MIME-Version: 1.0`);
+  const altPart = [
+    `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
+    '',
+    `--${altBoundary}`,
+    'Content-Type: text/plain; charset="UTF-8"',
+    'Content-Transfer-Encoding: base64',
+    '',
+    wrapBase64(utf8ToBase64(params.text || '')),
+    `--${altBoundary}`,
+    'Content-Type: text/html; charset="UTF-8"',
+    'Content-Transfer-Encoding: base64',
+    '',
+    wrapBase64(utf8ToBase64(params.html || params.text || '')),
+    `--${altBoundary}--`,
+  ].join('\r\n');
 
-  if (logoBase64) {
-    headers.push(
-      `Content-Type: multipart/related; boundary="${relBoundary}"`,
-      ``,
+  let rawMessage: string;
+  if (logoB64) {
+    headers.push(`Content-Type: multipart/related; boundary="${relBoundary}"`);
+    rawMessage = [
+      ...headers,
+      '',
       `--${relBoundary}`,
-      `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
-      ``,
-      `--${altBoundary}`,
-      `Content-Type: text/plain; charset="UTF-8"`,
-      `Content-Transfer-Encoding: base64`,
-      ``,
-      wrapBase64(utf8ToBase64(opts.text)),
-      ``,
-      `--${altBoundary}`,
-      `Content-Type: text/html; charset="UTF-8"`,
-      `Content-Transfer-Encoding: base64`,
-      ``,
-      wrapBase64(utf8ToBase64(preparedHtml)),
-      ``,
-      `--${altBoundary}--`,
-      ``,
+      altPart,
       `--${relBoundary}`,
-      `Content-Type: image/png; name="arena-pro-logo.png"`,
-      `Content-Transfer-Encoding: base64`,
+      'Content-Type: image/png; name="arena_pro_logo.png"',
+      'Content-Transfer-Encoding: base64',
       `Content-ID: <${ARENA_LOGO_CID}>`,
-      `Content-Disposition: inline; filename="arena-pro-logo.png"`,
-      ``,
-      logoBase64,
-      ``,
-      `--${relBoundary}--`
-    );
+      'Content-Disposition: inline; filename="arena_pro_logo.png"',
+      '',
+      logoB64,
+      `--${relBoundary}--`,
+    ].join('\r\n');
   } else {
-    headers.push(
-      `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
-      ``,
-      `--${altBoundary}`,
-      `Content-Type: text/plain; charset="UTF-8"`,
-      `Content-Transfer-Encoding: base64`,
-      ``,
-      wrapBase64(utf8ToBase64(opts.text)),
-      ``,
-      `--${altBoundary}`,
-      `Content-Type: text/html; charset="UTF-8"`,
-      `Content-Transfer-Encoding: base64`,
-      ``,
-      wrapBase64(utf8ToBase64(preparedHtml)),
-      ``,
-      `--${altBoundary}--`
-    );
+    rawMessage = [...headers, altPart].join('\r\n');
   }
 
-  const raw = toBase64Url(headers.join('\r\n'));
-
-  const res = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${opts.accessToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ raw }),
-  });
-
-  if (!res.ok) {
-    let errText = '';
-    try {
-      const errJson = (await res.json()) as { error?: { message?: string } };
-      errText = errJson.error?.message || '';
-    } catch {
-      // ignore
+  try {
+    const res = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${params.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ raw: toBase64Url(rawMessage) }),
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      return { ok: false, status: res.status, error: errText || res.statusText };
     }
+    return { ok: true, status: res.status };
+  } catch (err) {
     return {
       ok: false,
-      status: res.status,
-      error: errText || `Gmail API error (${res.status})`,
+      status: 0,
+      error: err instanceof Error ? err.message : 'Network error sending email.',
     };
   }
+}
 
-  return { ok: true, status: res.status };
+export async function sendEmailViaGmailApi(
+  accessToken: string,
+  senderEmail: string | null | undefined,
+  targets: EmailDispatchTarget[]
+): Promise<{ sent: number; failed: number }> {
+  let sent = 0;
+  let failed = 0;
+  for (const target of targets) {
+    const res = await sendSingleEmailViaGmailApi({
+      accessToken,
+      fromEmail: senderEmail,
+      to: target.email,
+      subject: target.subject,
+      text: target.text,
+      html: target.html,
+    });
+    if (res.ok) {
+      sent += 1;
+    } else {
+      failed += 1;
+    }
+  }
+  return { sent, failed };
 }
